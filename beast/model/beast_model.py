@@ -122,9 +122,14 @@ class Beast(torch.nn.Module):
         `embed_dim` channels, after the second set of blocks.
     upsample_mix : torch.nn.Linear or jigsaw.modules.DistributedLinear
         Linear layer over the channels, applied after `upsample`.
-    patch_recovery : torch.nn.ConvTranspose2d or jigsaw.modules.DistributedConvTranspose2d
-        Transposed convolution from the output of the third set of blocks,
-        concatenated with the patch embedding, to `out_channels` channels.
+    patch_recovery : torch.nn.Conv2d or jigsaw.modules.DistributedConv2d
+        3x3 convolution from the bilinearly upsampled output of the third set
+        of blocks, concatenated with the input, to `out_channels` channels.
+        Applied with a periodic longitude halo of one column.
+    roll_lon_fwd : jigsaw.modules.Roll or jigsaw.modules.DistributedRoll
+        Rolls the longitudes by +1, to fetch the western halo column.
+    roll_lon_bwd : jigsaw.modules.Roll or jigsaw.modules.DistributedRoll
+        Rolls the longitudes by -1, to fetch the eastern halo column.
     transformer_1 : torch.nn.ModuleList
         Transformer blocks of the first set, at full resolution.
     transformer_down : torch.nn.ModuleList
@@ -391,19 +396,41 @@ class Beast(torch.nn.Module):
             row_group=self.spatial_group,
             col_group=self.channel_group,
         )
-
-        self.patch_recovery: torch.nn.Module = DistributedConvTranspose2d(
-            self.embed_dim * 2,
+        
+        # Smoothing convolution after the bilinear upsampling. Its input carries
+        # one periodic halo column on each side (see `_lon_halo`); jigsaw's
+        # zero/neighbour padding only reaches the outputs cropped afterwards.
+        self.patch_recovery: torch.nn.Module = DistributedConv2d(
+            self.embed_dim + self.in_channels,
             self.out_channels,  # global values
-            self.kernel_size,
+            3,
             self.device,
             self.spatial_group,
             self.channel_group,
-            stride=self.stride,
-            padding=self.padding,
-            dilation=self.dilation,
+            stride=1,
+            padding=(1, 1),
+            dilation=1,
             groups=1,
             bias=True,
+            dtype=self.dtype,
+        )
+
+        # Rolls by one longitude: their first/last column is the periodic
+        # neighbour of the local shard, also across the rank 0 / last-rank seam.
+        self.roll_lon_fwd: torch.nn.Module = DistributedRoll(
+            shifts=(1,),
+            dims=(-1,),
+            distributed_dims=(-1,),
+            spatial_groups=(self.spatial_group,),
+            device=self.device,
+            dtype=self.dtype,
+        )
+        self.roll_lon_bwd: torch.nn.Module = DistributedRoll(
+            shifts=(-1,),
+            dims=(-1,),
+            distributed_dims=(-1,),
+            spatial_groups=(self.spatial_group,),
+            device=self.device,
             dtype=self.dtype,
         )
 
@@ -634,18 +661,21 @@ class Beast(torch.nn.Module):
             dtype=self.dtype,
         )
 
-        self.patch_recovery = torch.nn.ConvTranspose2d(
-            self.embed_dim * 2,
+        self.patch_recovery = torch.nn.Conv2d(
+            self.embed_dim + self.in_channels,
             self.out_channels,  # global values
-            self.kernel_size,
-            self.stride,
-            padding=self.padding,
-            dilation=self.dilation,
+            3,
+            1,
+            padding=(1, 1),
+            dilation=1,
             bias=True,
             groups=1,
             device=self.device,
             dtype=self.dtype,
         )
+
+        self.roll_lon_fwd = Roll(shifts=(1,), dims=(-1,))
+        self.roll_lon_bwd = Roll(shifts=(-1,), dims=(-1,))
 
         # Use normal transformer if `nice_norm` is set to false
         block_cls = (
@@ -720,6 +750,27 @@ class Beast(torch.nn.Module):
             shifts=(-self.window_size_inner[0] // 2, -self.window_size_inner[1] // 2),
             dims=(-3, -2),
         )
+
+    def _lon_halo(self, x: torch.Tensor) -> torch.Tensor:
+        """Pad the local shard periodically by one longitude on each side.
+
+        The halo columns come from the neighbouring ``JSpatial`` ranks, and the
+        first and last rank wrap around to each other, since longitude is
+        periodic. With one rank the field wraps onto itself.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Local field of shape ``(batch, channels, lat, lon)``.
+
+        Returns
+        -------
+        torch.Tensor
+            Field of shape ``(batch, channels, lat, lon + 2)``.
+        """
+        left = self.roll_lon_fwd(x)[..., :1]
+        right = self.roll_lon_bwd(x)[..., -1:]
+        return torch.cat((left, x, right), dim=-1)
 
     def _get_windows(self, x: torch.Tensor, window_size: Sequence[int]) -> torch.Tensor:
         """Split a field into non-overlapping attention windows.
@@ -819,8 +870,9 @@ class Beast(torch.nn.Module):
         )
 
         # x has global shape (B, channels, xlat, xlon)
-        x = self.patch_embedding(x)
         x_res = x.clone()
+        x = self.patch_embedding(x)
+        
         batch_size, channels, xlat, xlon = x.shape  # noqa: N806
         x = x.permute(0, 2, 3, 1).contiguous()
 
@@ -941,8 +993,21 @@ class Beast(torch.nn.Module):
             )
             x = self.unroll_out(x)  # [B, lat, lon, channels]
         batch_size, xlat, xlon, channels = x.shape  # noqa: N806
-        x = x.permute(0, 3, 1, 2).contiguous()
+        x = x.permute(0, 3, 1, 2).contiguous()  # [B, C, H, W_local]
 
-        x = self.patch_recovery(torch.cat((x, x_res), dim=-3))  # concat along channels
+        # Bilinear x2 upsampling, periodic in longitude. With one halo column on
+        # each side the upsampled columns [1, 2 W_local + 3) are exact, the
+        # outer two are clamped at the shard edge, so keep one exact halo
+        # column per side for the smoothing convolution.
+        x = self._lon_halo(x)  # [B, C, H, W_local + 2]
+        x = torch.nn.functional.interpolate(
+            x, scale_factor=2, mode="bilinear", align_corners=False
+        )  # [B, C, 2H, 2 W_local + 4]
+        x = x[..., 1:-1]  # [B, C, 2H, 2 W_local + 2]
 
+        x_res = self._lon_halo(x_res)  # [B, in_channels, 2H, 2 W_local + 2]
+        x = self.patch_recovery(torch.cat((x, x_res), dim=-3))
+        # Outputs at the halo columns saw jigsaw's padding instead of periodic
+        # neighbours; the same crop on every rank removes them.
+        x = x[..., 1:-1]  # [B, out_channels, 2H, 2 W_local]
         return x

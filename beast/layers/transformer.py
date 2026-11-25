@@ -86,6 +86,8 @@ class TransformerBlock(torch.nn.Module):
         Device to place parameters on.
     qk_norm : bool, default: False
         Whether to normalize queries and keys in the attention.
+    mlp_ratio : float, default: 1.0
+        Hidden dimension of the MLP as a multiple of `out_dim`.
 
     Attributes
     ----------
@@ -109,6 +111,7 @@ class TransformerBlock(torch.nn.Module):
         dropout: float = 0.0,
         device: torch.device | None = None,
         qk_norm: bool = False,
+        mlp_ratio: float = 1.0,
     ) -> None:
         super().__init__()
         self.in_dim = in_dim
@@ -133,7 +136,12 @@ class TransformerBlock(torch.nn.Module):
         self.layer_norm1 = torch.nn.LayerNorm(self.out_dim, device=device)
         self.layer_norm2 = torch.nn.LayerNorm(self.out_dim, device=device)
 
-        self.mlp = mlp.MLP(self.out_dim, self.out_dim, self.out_dim, device=self.device)
+        self.mlp = mlp.MLP(
+            self.out_dim,
+            int(self.out_dim * mlp_ratio),
+            self.out_dim,
+            device=self.device,
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Apply attention and the MLP, each with a residual connection.
@@ -175,6 +183,8 @@ class NiceTransformer(torch.nn.Module):
         Device to place parameters on.
     qk_norm : bool, default: False
         Whether to normalize queries and keys in the attention.
+    mlp_ratio : float, default: 1.0
+        Hidden dimension of the MLP as a multiple of `out_dim`.
 
     Attributes
     ----------
@@ -199,6 +209,7 @@ class NiceTransformer(torch.nn.Module):
         dropout: float = 0.0,
         device: torch.device | None = None,
         qk_norm: bool = False,
+        mlp_ratio: float = 1.0,
     ) -> None:
         super().__init__()
         self.in_dim = in_dim
@@ -228,7 +239,12 @@ class NiceTransformer(torch.nn.Module):
             self.out_dim, self.noise_dim, device=device
         ).to(self.device)
 
-        self.MLP = mlp.MLP(self.out_dim, self.out_dim, self.out_dim, device=self.device)
+        self.MLP = mlp.MLP(
+            self.out_dim,
+            int(self.out_dim * mlp_ratio),
+            self.out_dim,
+            device=self.device,
+        )
 
     def forward(self, x: torch.Tensor, noise: torch.Tensor) -> torch.Tensor:
         """Apply attention and the MLP, each with a residual connection.
@@ -288,6 +304,8 @@ class DistributedTransformer(torch.nn.Module):
         shared by all heads, see :func:`_shard_qk_norm`.
     dtype : torch.dtype, default: torch.float32
         Data type passed to the attention.
+    mlp_ratio : float, default: 1.0
+        Hidden dimension of the MLP as a multiple of `out_dim`.
 
     Attributes
     ----------
@@ -319,6 +337,7 @@ class DistributedTransformer(torch.nn.Module):
         qk_norm: bool = False,
         shard_qk_norm: bool = False,
         dtype: torch.dtype = torch.float32,
+        mlp_ratio: float = 1.0,
     ):
         super().__init__()
 
@@ -349,7 +368,7 @@ class DistributedTransformer(torch.nn.Module):
 
         self.mlp = mlp.DistributedSynchronizedMLP(
             out_dim,
-            out_dim,
+            int(out_dim * mlp_ratio),
             out_dim,
             bias=True,
             dropout=dropout,
@@ -422,6 +441,8 @@ class DistributedNICETransformer(torch.nn.Module):
         shared by all heads, see :func:`_shard_qk_norm`.
     dtype : torch.dtype, default: torch.float32
         Data type passed to the attention.
+    mlp_ratio : float, default: 1.0
+        Hidden dimension of the MLP as a multiple of `out_dim`.
 
     Attributes
     ----------
@@ -452,6 +473,7 @@ class DistributedNICETransformer(torch.nn.Module):
         qk_norm: bool = False,
         shard_qk_norm: bool = False,
         dtype: torch.dtype = torch.float32,
+        mlp_ratio: float = 1.0,
     ):
         super().__init__()
         self.attention_block = DistributedAttention(
@@ -491,7 +513,7 @@ class DistributedNICETransformer(torch.nn.Module):
 
         self.mlp = mlp.DistributedSynchronizedMLP(
             out_dim,
-            out_dim,
+            int(out_dim * mlp_ratio),
             out_dim,
             bias=True,
             dropout=dropout,

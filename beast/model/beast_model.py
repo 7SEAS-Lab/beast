@@ -76,6 +76,9 @@ class Beast(torch.nn.Module):
         trained with jigsaw before the norms were shared (e.g. the
         ``BEAST-JUPITER-0.7B-1.8K`` checkpoints of August 2026), at the
         ``JChannel`` size they were trained with.
+    mlp_ratio : float, default: 1.0
+        Hidden dimension of the transformer MLPs as a multiple of their
+        input dimension.
     bayesian : bool, default: False
         Whether the distributed layers are Bayesian.
     nice_norm : bool, default: False
@@ -181,6 +184,8 @@ class Beast(torch.nn.Module):
         # Norm
         qk_norm: bool = False,
         shard_qk_norm: bool = False,
+        # MLP
+        mlp_ratio: float = 1.0,
         # Boolean flags
         bayesian: bool = False,
         nice_norm: bool = False,
@@ -224,6 +229,7 @@ class Beast(torch.nn.Module):
         self.bayesian = bayesian
         self.qk_norm = qk_norm
         self.shard_qk_norm = shard_qk_norm
+        self.mlp_ratio = mlp_ratio
         self.nice_norm = nice_norm
 
         self._build_model()
@@ -453,6 +459,7 @@ class Beast(torch.nn.Module):
                         qk_norm=self.qk_norm,
                         shard_qk_norm=self.shard_qk_norm,
                         dtype=self.dtype,
+                        mlp_ratio=self.mlp_ratio,
                     ).to(self.device)
                     for _ in torch.arange(2 * self.n_full_blocks[0])
                 ]
@@ -475,6 +482,7 @@ class Beast(torch.nn.Module):
                         qk_norm=self.qk_norm,
                         shard_qk_norm=self.shard_qk_norm,
                         dtype=self.dtype,
+                        mlp_ratio=self.mlp_ratio,
                     ).to(self.device)
                     for _ in torch.arange(2 * self.n_full_blocks[1])
                 ]
@@ -497,6 +505,7 @@ class Beast(torch.nn.Module):
                         qk_norm=self.qk_norm,
                         shard_qk_norm=self.shard_qk_norm,
                         dtype=self.dtype,
+                        mlp_ratio=self.mlp_ratio,
                     ).to(self.device)
                     for _ in torch.arange(2 * self.n_full_blocks[2])
                 ]
@@ -518,6 +527,7 @@ class Beast(torch.nn.Module):
                         qk_norm=self.qk_norm,
                         shard_qk_norm=self.shard_qk_norm,
                         dtype=self.dtype,
+                        mlp_ratio=self.mlp_ratio,
                     ).to(self.device)
                     for _ in torch.arange(2 * self.n_full_blocks[0])
                 ]
@@ -539,6 +549,7 @@ class Beast(torch.nn.Module):
                         qk_norm=self.qk_norm,
                         shard_qk_norm=self.shard_qk_norm,
                         dtype=self.dtype,
+                        mlp_ratio=self.mlp_ratio,
                     ).to(self.device)
                     for _ in torch.arange(2 * self.n_full_blocks[1])
                 ]
@@ -560,6 +571,7 @@ class Beast(torch.nn.Module):
                         qk_norm=self.qk_norm,
                         shard_qk_norm=self.shard_qk_norm,
                         dtype=self.dtype,
+                        mlp_ratio=self.mlp_ratio,
                     ).to(self.device)
                     for _ in torch.arange(2 * self.n_full_blocks[2])
                 ]
@@ -688,6 +700,7 @@ class Beast(torch.nn.Module):
             {"noise_dim": self.noise_dim} if self.nice_norm else {}
         )
         block_kwargs["qk_norm"] = self.qk_norm
+        block_kwargs["mlp_ratio"] = self.mlp_ratio
 
         self.transformer_1 = torch.nn.ModuleList(
             [

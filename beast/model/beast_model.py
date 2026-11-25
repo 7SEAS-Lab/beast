@@ -79,6 +79,14 @@ class Beast(torch.nn.Module):
     mlp_ratio : float, default: 1.0
         Hidden dimension of the transformer MLPs as a multiple of their
         input dimension.
+    upsample_mode : {"conv_transpose", "interpolate"}, default: "conv_transpose"
+        How the second set of blocks is upsampled back to the outer grid.
+        ``"conv_transpose"`` uses a 2x2 transposed convolution with stride 2
+        followed by an ``embed_dim -> embed_dim`` `upsample_mix`.
+        ``"interpolate"`` uses bilinear x2 interpolation, periodic in
+        longitude, followed by a ``2 * embed_dim -> embed_dim`` `upsample_mix`;
+        it has no `upsample` layer, so its parameters differ from those of
+        ``"conv_transpose"``.
     bayesian : bool, default: False
         Whether the distributed layers are Bayesian.
     nice_norm : bool, default: False
@@ -122,9 +130,12 @@ class Beast(torch.nn.Module):
         channels, before the second set of blocks.
     upsample : torch.nn.ConvTranspose2d or jigsaw.modules.DistributedConvTranspose2d
         Transposed convolution with stride 2 from ``2 * embed_dim`` to
-        `embed_dim` channels, after the second set of blocks.
+        `embed_dim` channels, after the second set of blocks. Only built if
+        `upsample_mode` is ``"conv_transpose"``.
     upsample_mix : torch.nn.Linear or jigsaw.modules.DistributedLinear
-        Linear layer over the channels, applied after `upsample`.
+        Linear layer over the channels after the upsampling, to `embed_dim`
+        channels from `embed_dim` (``"conv_transpose"``) or
+        ``2 * embed_dim`` (``"interpolate"``).
     patch_recovery : torch.nn.Conv2d or jigsaw.modules.DistributedConv2d
         3x3 convolution from the bilinearly upsampled output of the third set
         of blocks, concatenated with the input, to `out_channels` channels.
@@ -186,6 +197,8 @@ class Beast(torch.nn.Module):
         shard_qk_norm: bool = False,
         # MLP
         mlp_ratio: float = 1.0,
+        # Upsampling
+        upsample_mode: str = "conv_transpose",
         # Boolean flags
         bayesian: bool = False,
         nice_norm: bool = False,
@@ -230,6 +243,7 @@ class Beast(torch.nn.Module):
         self.qk_norm = qk_norm
         self.shard_qk_norm = shard_qk_norm
         self.mlp_ratio = mlp_ratio
+        self.upsample_mode = upsample_mode
         self.nice_norm = nice_norm
 
         self._build_model()
@@ -248,7 +262,22 @@ class Beast(torch.nn.Module):
         AssertionError
             If a window size is odd, or the width is not divisible by the size
             of `spatial_group` times the patch and window sizes.
+        ValueError
+            If `upsample_mode` is not ``"conv_transpose"`` or ``"interpolate"``.
         """
+        if self.upsample_mode not in ("conv_transpose", "interpolate"):
+            raise ValueError(
+                f"upsample_mode must be 'conv_transpose' or 'interpolate', "
+                f"got {self.upsample_mode!r}."
+            )
+        # Input channels of `upsample_mix`: the transposed convolution halves
+        # the channels, the interpolation keeps them.
+        self._mix_in_dim = (
+            self.embed_dim
+            if self.upsample_mode == "conv_transpose"
+            else 2 * self.embed_dim
+        )
+
         assert self.window_size_outer[0] % 2 == 0, (
             "window_outer[0] size must be divisible by 2"
         )
@@ -310,13 +339,16 @@ class Beast(torch.nn.Module):
         else:
             self._build_sequential_model()
 
+        upsample = (
+            [self.upsample] if self.upsample_mode == "conv_transpose" else []
+        )
         self.params = torch.nn.ModuleDict(
             {
                 "low_lr": torch.nn.ModuleList(
                     [
                         self.patch_embedding,
                         self.downsample,
-                        self.upsample,
+                        *upsample,
                         self.upsample_mix,
                         self.patch_recovery,
                     ]
@@ -376,24 +408,25 @@ class Beast(torch.nn.Module):
             dtype=self.dtype,
         )
 
-        self.upsample: torch.nn.Module = DistributedConvTranspose2d(
-            self.embed_dim * 2,
-            self.embed_dim,  # global values
-            2,
-            self.device,
-            self.spatial_group,
-            self.channel_group,
-            stride=2,
-            padding=self.padding,
-            dilation=self.dilation,
-            groups=1,
-            bias=True,
-            dtype=self.dtype,
-        )
+        if self.upsample_mode == "conv_transpose":
+            self.upsample: torch.nn.Module = DistributedConvTranspose2d(
+                self.embed_dim * 2,
+                self.embed_dim,  # global values
+                2,
+                self.device,
+                self.spatial_group,
+                self.channel_group,
+                stride=2,
+                padding=self.padding,
+                dilation=self.dilation,
+                groups=1,
+                bias=True,
+                dtype=self.dtype,
+            )
 
         # each process would have weights: [embed //2 , embed]
         self.upsample_mix: torch.nn.Module = DistributedLinear(
-            in_dim=self.embed_dim,
+            in_dim=self._mix_in_dim,
             out_dim=self.embed_dim,
             bias=True,
             local_rank=self.local_rank,
@@ -652,21 +685,22 @@ class Beast(torch.nn.Module):
             dtype=self.dtype,
         )
 
-        self.upsample = torch.nn.ConvTranspose2d(
-            self.embed_dim * 2,
-            self.embed_dim,  # global values
-            2,
-            2,
-            padding=self.padding,
-            dilation=self.dilation,
-            groups=1,
-            device=self.device,
-            bias=True,
-            dtype=self.dtype,
-        )
+        if self.upsample_mode == "conv_transpose":
+            self.upsample = torch.nn.ConvTranspose2d(
+                self.embed_dim * 2,
+                self.embed_dim,  # global values
+                2,
+                2,
+                padding=self.padding,
+                dilation=self.dilation,
+                groups=1,
+                device=self.device,
+                bias=True,
+                dtype=self.dtype,
+            )
 
         self.upsample_mix = torch.nn.Linear(
-            self.embed_dim,
+            self._mix_in_dim,
             self.embed_dim,
             bias=True,
             device=self.device,
@@ -784,6 +818,36 @@ class Beast(torch.nn.Module):
         left = self.roll_lon_fwd(x)[..., :1]
         right = self.roll_lon_bwd(x)[..., -1:]
         return torch.cat((left, x, right), dim=-1)
+
+    def _upsample(self, x: torch.Tensor) -> torch.Tensor:
+        """Upsample the output of the second set of blocks by 2.
+
+        With `upsample_mode` ``"conv_transpose"`` this applies `upsample`. With
+        ``"interpolate"`` it interpolates bilinearly, periodic in longitude:
+        with one halo column on each side, the upsampled columns
+        ``[2, 2 lon + 2)`` only depend on true or periodic neighbours and are
+        kept. Latitudes are clamped at the poles.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Local field of shape ``(batch, 2 * embed_dim, lat, lon)``, with the
+            channels sharded over ``JChannel``.
+
+        Returns
+        -------
+        torch.Tensor
+            Local field of shape ``(batch, channels, 2 lat, 2 lon)``, with
+            `embed_dim` (``"conv_transpose"``) or ``2 * embed_dim``
+            (``"interpolate"``) global channels.
+        """
+        if self.upsample_mode == "conv_transpose":
+            return self.upsample(x)
+        x = self._lon_halo(x)  # [B, 2C, lat, lon + 2]
+        x = torch.nn.functional.interpolate(
+            x, scale_factor=2, mode="bilinear", align_corners=False
+        )  # [B, 2C, 2 lat, 2 lon + 4]
+        return x[..., 2:-2]  # [B, 2C, 2 lat, 2 lon]
 
     def _get_windows(self, x: torch.Tensor, window_size: Sequence[int]) -> torch.Tensor:
         """Split a field into non-overlapping attention windows.
@@ -962,13 +1026,14 @@ class Beast(torch.nn.Module):
 
         x = x.permute(0, 3, 1, 2).contiguous()
 
-        x = self.upsample(x)
+        x = self._upsample(x)
 
-        batch_size, channels, xlat, xlon = x.shape
+        batch_size, _, xlat, xlon = x.shape
 
         x = x.permute(0, 2, 3, 1).flatten(start_dim=1, end_dim=2).contiguous()
         x = self.activation(x)
         x = self.upsample_mix(x)
+        channels = x.shape[-1]  # local embed_dim
         x = x.reshape(batch_size, xlat, xlon, channels)
 
         x = x + x_res2

@@ -210,3 +210,28 @@ def load_state_dict(
         optimizer,
         start_epoch,
     )  # return optimizer regardless, even if it is None
+
+
+def transplant_weights(
+    model: torch.nn.Module,
+    checkpoint_file: str, 
+    map_location: str | torch.device = "cpu"
+):
+    if dist.get_rank() == 0:
+        print(f"Transplanting weights from {checkpoint_file}")
+
+    checkpoint = load_checkpoint(checkpoint_file, map_location=map_location)
+    model_state_dict = checkpoint["model_state_dict"]
+
+    try:
+        state_dict = {}
+        for key in model_state_dict.keys():
+            state_dict[key[7:]] = model_state_dict[key]
+
+        model.load_state_dict(state_dict)
+    except Exception as err:
+        if dist.get_rank() == 0:
+            print(err)
+            print("Model cannot be loaded from checkpoint. Reinitializing model.")
+
+    return model

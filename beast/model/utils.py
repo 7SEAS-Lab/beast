@@ -95,6 +95,7 @@ def convert_jigsaw_vi(
     kaiming_initialization: bool = True,
     prior_initialization: bool = False,
     return_log_probs: bool = True,
+    keep_weights: bool = False,
 ) -> None:
     """Make a module with jigsaw layers Bayesian, in place.
 
@@ -134,6 +135,8 @@ def convert_jigsaw_vi(
         Whether to initialize the variational parameters from the prior.
     return_log_probs : bool, default: True
         Whether the converted module returns log probabilities.
+    keep_weights: bool, default: False
+        Whether to transplant weight from a previous deterministic model.
     """
     vi.utils.convert.ban_convert(DistributedLayerNorm)
     vi.utils.convert.ban_convert(NiceNorm)
@@ -149,17 +152,6 @@ def convert_jigsaw_vi(
         }
         for m in module.modules()
     }
-
-    vi.convert_to_vimodule(
-        module,
-        variational_distribution=variational_distribution,
-        prior=prior,
-        rescale_prior=rescale_prior,
-        kaiming_initialization=kaiming_initialization,
-        prior_initialization=prior_initialization,
-        return_log_probs=return_log_probs,
-        keep_weights=False,
-    )
 
     num_jchannel = dist.get_world_size(channel_pg)
 
@@ -183,7 +175,7 @@ def convert_jigsaw_vi(
         previous: int = self._old_calculate_fan_in(variable_shapes=variable_shapes)  # type: ignore
         return previous * num_jchannel
 
-    fan_in_rescale_list = ["AVIDistributedLinear", "AVIDistributedConvTranspose2d"]
+    fan_in_rescale_list = ["DistributedLinear", "DistributedConvTranspose2d"]
 
     for mname, m in module.named_modules():
         class_name = m.__class__.__name__
@@ -191,8 +183,19 @@ def convert_jigsaw_vi(
         if class_name in fan_in_rescale_list:
             m._old_calculate_fan_in = m._calculate_fan_in
             m._calculate_fan_in = types.MethodType(new_cf_channel, m)
-            m.reset_variational_parameters()
 
+    vi.convert_to_vimodule(
+        module,
+        variational_distribution=variational_distribution,
+        prior=prior,
+        rescale_prior=rescale_prior,
+        kaiming_initialization=kaiming_initialization,
+        prior_initialization=prior_initialization,
+        return_log_probs=return_log_probs,
+        keep_weights=keep_weights,
+    )
+
+    for mname, m in module.named_modules():
         if isinstance(m, vi.VIModule) and m.random_variables is not None:
             for var in m.random_variables:
                 if m.variational_distribution[var] is None:

@@ -87,6 +87,19 @@ class Beast(torch.nn.Module):
         longitude, followed by a ``2 * embed_dim -> embed_dim`` `upsample_mix`;
         it has no `upsample` layer, so its parameters differ from those of
         ``"conv_transpose"``.
+    residual_output : bool, default: False
+        Predict the change from the last input timestep instead of the full
+        state. The last input timestep is added to every output timestep in
+        fp32, outside autocast, so that the output is not rounded to the
+        precision of `patch_recovery` (bf16 under autocast). The parameters are
+        the same as without it: shifting the centre tap of `patch_recovery` by
+        the identity converts between the two.
+    n_in_timesteps : int, default: 1
+        Number of input timesteps stacked in the input channels. Only used with
+        `residual_output`.
+    n_out_timesteps : int, default: 1
+        Number of output timesteps stacked in the output channels. Only used
+        with `residual_output`.
     bayesian : bool, default: False
         Whether the distributed layers are Bayesian.
     nice_norm : bool, default: False
@@ -199,6 +212,10 @@ class Beast(torch.nn.Module):
         mlp_ratio: float = 1.0,
         # Upsampling
         upsample_mode: str = "conv_transpose",
+        # Output
+        residual_output: bool = False,
+        n_in_timesteps: int = 1,
+        n_out_timesteps: int = 1,
         # Boolean flags
         bayesian: bool = False,
         nice_norm: bool = False,
@@ -244,6 +261,9 @@ class Beast(torch.nn.Module):
         self.shard_qk_norm = shard_qk_norm
         self.mlp_ratio = mlp_ratio
         self.upsample_mode = upsample_mode
+        self.residual_output = residual_output
+        self.n_in_timesteps = n_in_timesteps
+        self.n_out_timesteps = n_out_timesteps
         self.nice_norm = nice_norm
 
         self._build_model()
@@ -263,7 +283,9 @@ class Beast(torch.nn.Module):
             If a window size is odd, or the width is not divisible by the size
             of `spatial_group` times the patch and window sizes.
         ValueError
-            If `upsample_mode` is not ``"conv_transpose"`` or ``"interpolate"``.
+            If `upsample_mode` is not ``"conv_transpose"`` or ``"interpolate"``,
+            or if `residual_output` is set and the channels do not split into
+            timesteps evenly on every ``JChannel`` shard.
         """
         if self.upsample_mode not in ("conv_transpose", "interpolate"):
             raise ValueError(
@@ -312,6 +334,9 @@ class Beast(torch.nn.Module):
         self.up_group_size = (
             dist.get_world_size(group=self.up_group) if self.up_group is not None else 1
         )
+
+        if self.residual_output:
+            self._check_residual_layout()
 
         self._parallelism = self.dtp_group_size
 
@@ -798,6 +823,75 @@ class Beast(torch.nn.Module):
             dims=(-3, -2),
         )
 
+    def _check_residual_layout(self) -> None:
+        """Check that the last input timestep lines up with the outputs.
+
+        The input channels of a ``JChannel`` shard are its variables for each
+        input timestep, followed by the constant masks; its output channels are
+        its variables for each output timestep. Every shard must hold the same
+        number of variables, so that the last input timestep can be added to
+        each output timestep locally.
+
+        Raises
+        ------
+        ValueError
+            If the channels do not split into timesteps evenly on every shard.
+        """
+        n_in, n_out = self.n_in_timesteps, self.n_out_timesteps
+        if n_in < 1 or n_out < 1 or self.out_channels % n_out:
+            raise ValueError(
+                f"residual_output needs out_channels={self.out_channels} to be "
+                f"a multiple of n_out_timesteps={n_out} >= 1, and "
+                f"n_in_timesteps={n_in} >= 1."
+            )
+        n_vars = self.out_channels // n_out
+        if n_vars % self.channel_group_size or n_in * n_vars > self.in_channels:
+            raise ValueError(
+                f"residual_output needs the {n_vars} variables to split evenly "
+                f"over {self.channel_group_size} JChannel shards, and "
+                f"in_channels={self.in_channels} to hold {n_in} timesteps of "
+                f"them."
+            )
+
+    def _last_input_step(self, x: torch.Tensor) -> torch.Tensor:
+        """Return the local variables of the last input timestep, in fp32.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Local input of shape ``(..., in_channels, lat, lon)``.
+
+        Returns
+        -------
+        torch.Tensor
+            Shape ``(..., variables, lat, lon)``, the variables of this
+            ``JChannel`` shard.
+        """
+        n_vars = self.out_channels // self.n_out_timesteps // self.channel_group_size
+        start = (self.n_in_timesteps - 1) * n_vars
+        return x[..., start : start + n_vars, :, :].float()
+
+    def _add_last_input_step(
+        self, x: torch.Tensor, x_last: torch.Tensor
+    ) -> torch.Tensor:
+        """Add the last input timestep to every output timestep, in fp32.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Predicted change of shape ``(..., out_channels, lat, lon)``.
+        x_last : torch.Tensor
+            Output of `_last_input_step`.
+
+        Returns
+        -------
+        torch.Tensor
+            The fp32 prediction of the full state, shaped like `x`.
+        """
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            x_last = torch.cat([x_last] * self.n_out_timesteps, dim=-3)
+            return x.float() + x_last
+
     def _lon_halo(self, x: torch.Tensor) -> torch.Tensor:
         """Pad the local shard periodically by one longitude on each side.
 
@@ -948,6 +1042,8 @@ class Beast(torch.nn.Module):
 
         # x has global shape (B, channels, xlat, xlon)
         x_res = x.clone()
+        # Taken before any layer, so it keeps the input's precision.
+        x_last = self._last_input_step(x) if self.residual_output else None
         x = self.patch_embedding(x)
         
         batch_size, channels, xlat, xlon = x.shape  # noqa: N806
@@ -1088,4 +1184,6 @@ class Beast(torch.nn.Module):
         # Outputs at the halo columns saw jigsaw's padding instead of periodic
         # neighbours; the same crop on every rank removes them.
         x = x[..., 1:-1]  # [B, out_channels, 2H, 2 W_local]
+        if self.residual_output:
+            x = self._add_last_input_step(x, x_last)
         return x

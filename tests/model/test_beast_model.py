@@ -257,3 +257,91 @@ class TestBeastlingInit:
             "initialised, i.e. replicated without any group synchronising "
             f"them: {not_sharded}"
         )
+
+
+class TestResidualOutput:
+    """`residual_output` adds the last input timestep in fp32 to the prediction."""
+
+    @staticmethod
+    def _configs(n_in: int, n_out: int) -> tuple[dict, int]:
+        config = small_beast_config()
+        n_vars = config["out_channels"]
+        n_masks = config["in_channels"] - n_vars
+        config.update(in_channels=n_in * n_vars + n_masks, out_channels=n_out * n_vars)
+        return config, n_vars
+
+    @pytest.mark.parametrize(("n_in", "n_out"), [(1, 1), (2, 1), (2, 2)])
+    def test_matches_identity_shifted_weights(
+        self, n_in: int, n_out: int, device: torch.device
+    ) -> None:
+        """Shifting the centre tap by the identity converts between the two."""
+        config, n_vars = self._configs(n_in, n_out)
+        set_all_seeds(0)
+        full = Beast(**config, device=device).eval()
+        resid = Beast(
+            **config,
+            device=device,
+            residual_output=True,
+            n_in_timesteps=n_in,
+            n_out_timesteps=n_out,
+        ).eval()
+
+        # Shift the loaded parameter in place: `patch_recovery` is also
+        # registered in `params["low_lr"]`, so an edited state-dict entry
+        # would be overwritten by its alias.
+        resid.load_state_dict(full.state_dict())
+        first_last_step = config["embed_dim"] + (n_in - 1) * n_vars
+        with torch.no_grad():
+            weight = resid.patch_recovery.weight
+            for step in range(n_out):
+                for v in range(n_vars):
+                    weight[step * n_vars + v, first_last_step + v, 1, 1] -= 1.0
+
+        x = torch.rand(
+            2, config["in_channels"], config["height"], config["width"], device=device
+        )
+        tf32 = torch.backends.cudnn.allow_tf32
+        torch.backends.cudnn.allow_tf32 = False
+        try:
+            with torch.no_grad():
+                torch.testing.assert_close(resid(x), full(x), rtol=1e-5, atol=1e-5)
+        finally:
+            torch.backends.cudnn.allow_tf32 = tf32
+
+    def test_fp32_add_under_autocast(self, device: torch.device) -> None:
+        """Under bf16 autocast only the predicted change is rounded to bf16."""
+        config, n_vars = self._configs(2, 1)
+        model = Beast(
+            **config, device=device, residual_output=True, n_in_timesteps=2
+        ).eval()
+        x = torch.rand(
+            1, config["in_channels"], config["height"], config["width"], device=device
+        )
+        with torch.no_grad(), torch.autocast(device.type, dtype=torch.bfloat16):
+            y = model(x)
+        assert y.dtype == torch.float32
+        # The change is on the bf16 grid up to the fp32 rounding of the sum
+        # (~1e-7), far below the bf16 spacing (~1e-3); the full state is not.
+        change = y - x[:, n_vars : 2 * n_vars]
+        torch.testing.assert_close(
+            change, change.bfloat16().float(), rtol=0, atol=1e-6
+        )
+        assert not torch.equal(y, y.bfloat16().float())
+
+    @pytest.mark.parametrize(
+        ("n_in", "n_out", "in_channels"), [(1, 5, None), (3, 1, None), (2, 1, 20)]
+    )
+    def test_rejects_bad_layout(
+        self, n_in: int, n_out: int, in_channels: int | None, device: torch.device
+    ) -> None:
+        config, _ = self._configs(1, 1)
+        if in_channels is not None:
+            config["in_channels"] = in_channels
+        with pytest.raises(ValueError, match="residual_output"):
+            Beast(
+                **config,
+                device=device,
+                residual_output=True,
+                n_in_timesteps=n_in,
+                n_out_timesteps=n_out,
+            )

@@ -2,6 +2,7 @@
 
 import types
 from typing import cast
+import math
 
 import torch
 import torch.distributed as dist
@@ -172,8 +173,9 @@ def convert_jigsaw_vi(
         int
             The fan-in of the local shard times the size of `channel_pg`.
         """
-        previous: int = self._old_calculate_fan_in(variable_shapes=variable_shapes)  # type: ignore
-        return previous * num_jchannel
+        #previous: int = self._old_calculate_fan_in(variable_shapes=variable_shapes)  # type: ignore
+        #return previous * num_jchannel
+        return math.prod(self.global_weight_shape[1:])
 
     fan_in_rescale_list = ["DistributedLinear", "DistributedConvTranspose2d"]
 
@@ -181,7 +183,7 @@ def convert_jigsaw_vi(
         class_name = m.__class__.__name__
 
         if class_name in fan_in_rescale_list:
-            m._old_calculate_fan_in = m._calculate_fan_in
+            #m._old_calculate_fan_in = m._calculate_fan_in
             m._calculate_fan_in = types.MethodType(new_cf_channel, m)
 
     vi.convert_to_vimodule(
@@ -275,3 +277,22 @@ def count_model_parameters(
         total = total * 2  # Anticipate the mean + spread split, pre-conversion
 
     return total
+
+
+def sum_model_parameters(model, param="mean", only_weights=False):
+    if model.bayesian:
+        total = torch.zeros(())
+        for m in model.modules():
+            if not isinstance(m, vi.VIModule) or not m.random_variables:
+                continue  # containers like VISequential have no weights of their own
+            for var in m.random_variables:
+                if only_weights and var != "weight":
+                    continue
+                p = getattr(m, m.variational_parameter_name(var, param), None)
+                if p is not None:  # e.g. bias=False
+                    total = total + p.sum()
+    else:
+        total = sum(p.sum() for p in model.parameters())
+
+    return total
+

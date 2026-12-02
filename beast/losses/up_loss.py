@@ -127,7 +127,7 @@ class UPAllGaussLoss(vi.AnalyticalKullbackLeiblerLoss):
         """
         n_data = self._dataset_size if dataset_size is None else dataset_size
         log_prob = self.predictive_distribution.log_prob_from_parameters(
-            target, (mean, std)
+            target, (mean, std.log())
         ).mean(dim=0)
 
         if self.use_fmod:

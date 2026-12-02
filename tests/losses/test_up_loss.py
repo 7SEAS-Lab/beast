@@ -265,7 +265,8 @@ def test_backward(dummy_module: vi.VIModule, device: torch.device) -> None:
     )
 
     mean.backward()
-    expected_grads_mean = torch.ones_like(local_samples) / samples.numel()
+    # Scaled by the UP group size, so that DDP's average over SP sums it.
+    expected_grads_mean = world_size * torch.ones_like(local_samples) / samples.numel()
     assert torch.allclose(cast(Tensor, local_samples.grad), expected_grads_mean), (
         f"Gradient mismatch for mean: {local_samples.grad} vs {expected_grads_mean}"
     )
@@ -282,8 +283,10 @@ def test_backward(dummy_module: vi.VIModule, device: torch.device) -> None:
 
     local_samples.grad = None  # reset gradients before backward pass for std
     std2.backward()
-    expected_grads_std = (local_samples - global_mean) / (
-        global_std * (samples.numel() - 1)
+    expected_grads_std = (
+        world_size
+        * (local_samples - global_mean)
+        / (global_std * (samples.numel() - 1))
     )
     assert torch.allclose(cast(Tensor, local_samples.grad), expected_grads_std), (
         f"Gradient mismatch for std: {local_samples.grad} vs {expected_grads_std}"

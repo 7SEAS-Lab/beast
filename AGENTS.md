@@ -35,6 +35,7 @@ pre-commit install
 | Task | Command |
 |------|---------|
 | Tests, single process | `pytest` |
+| Tests, 2 ranks | `mpirun -n 2 pytest --device cpu` |
 | Tests, 4 ranks | `mpirun -n 4 pytest --device cpu` |
 | Lint and format | `ruff check --fix . && ruff format .` |
 | Type check (whole package) | `mypy` |
@@ -50,9 +51,12 @@ pre-commit install
   backticks follow the conventions in CONTRIBUTING.md.
 - Refer to process groups by their mesh names: `DP`, `SP`, `JSpatial`,
   `JChannel`, `DTP`, `DDP`.
-- If a change touches distributed code, run the tests with
-  `mpirun -n 4 pytest --device cpu`. Without `--device cpu`, a machine with fewer
-  than four GPUs fails with NCCL errors.
+- If a change touches distributed code, run the tests with both
+  `mpirun -n 2 pytest --device cpu` and `mpirun -n 4 pytest --device cpu`: a
+  test marked `dist(n)` runs only with exactly `n` ranks. Without `--device cpu`,
+  a machine with fewer GPUs than ranks fails with NCCL errors.
+- When a test uses a new rank count in `dist(n)`, add that count to the `ranks`
+  matrix in `.github/workflows/ci.yml`, otherwise CI skips the test.
 - The pre-commit hooks run the full test suite. Do not disable them.
 - Pre-commit type-checks only the committed files; run `mypy` on the whole
   package before pushing.

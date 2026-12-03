@@ -63,8 +63,6 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ["3.12", "3.13"]
-        # One entry per rank count used in a `dist(n)` marker: a test marked
-        # `dist(n)` runs only with exactly n ranks and is skipped otherwise.
         ranks: [1, 2, 4]
     steps:
       - uses: actions/checkout@v4

@@ -9,6 +9,7 @@ from jigsaw import debug, parallel  # type: ignore
 
 from beast.comm import create_process_mesh_dict
 from beast.layers import transformer
+from beast.layers.sharded_norm import HeadShardedLayerNorm
 
 
 class TestTransformer:
@@ -286,3 +287,54 @@ class TestSerialMatchesDistributed:
             distributed, process_mesh_dict, model_key="DTP"
         )
         assert distributed_count == serial_count
+
+
+class TestShardHeadQkNorm:
+    def test_each_head_group_uses_its_own_norm(self, device: torch.device) -> None:
+        """Recomputes the attention with one LayerNorm per contiguous head group,
+        independently of the layout jigsaw passes to ``q_norm`` and ``k_norm``."""
+        batch, seq, dim, heads, n_shards = 3, 5, 16, 4, 2
+        head_dim = dim // heads
+        attention = transformer.TransformerBlock(
+            dim,
+            dim,
+            dim,
+            heads,
+            device=device,
+            qk_norm=True,
+            norm_shards=2,
+            shard_qk_norm=True,
+        ).attention_block
+        with torch.no_grad():
+            for norm in (attention.q_norm, attention.k_norm):
+                norm.weight.normal_()
+                norm.bias.normal_()
+        x = torch.randn(batch, seq, dim, device=device)
+
+        def per_group(t: torch.Tensor, norm: HeadShardedLayerNorm) -> torch.Tensor:
+            groups = t.chunk(n_shards, dim=2)
+            return torch.cat(
+                [
+                    torch.nn.functional.layer_norm(
+                        g, (head_dim,), norm.weight[r], norm.bias[r]
+                    )
+                    for r, g in enumerate(groups)
+                ],
+                dim=2,
+            )
+
+        with torch.no_grad():
+            q, k, v = attention.qkv(x).reshape(batch, seq, 3, heads, head_dim).unbind(2)
+            q, k = per_group(q, attention.q_norm), per_group(k, attention.k_norm)
+            out = torch.nn.functional.scaled_dot_product_attention(
+                q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+            )
+            expected = attention.head_concat(out.transpose(1, 2).flatten(2))
+            torch.testing.assert_close(attention(x), expected)
+
+    def test_unsharded_block_keeps_shared_norms(self, device: torch.device) -> None:
+        block = transformer.TransformerBlock(
+            16, 16, 16, 4, device=device, qk_norm=True, shard_qk_norm=True
+        )
+        assert type(block.attention_block.q_norm) is torch.nn.LayerNorm
+        assert block.attention_block.q_norm.weight.shape == (4,)

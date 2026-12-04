@@ -16,6 +16,7 @@ from jigsaw.modules.attention import (  # type: ignore[import-not-found]
 )
 
 from beast.layers import mlp, nice_norm
+from beast.layers.sharded_norm import HeadShardedLayerNorm, ShardedLayerNorm
 
 _TE_DPA_REQUESTED = os.getenv("BEAST_USE_TE_DPA", "False") in ["True", "1"]
 if _TE_DPA_REQUESTED and not JIGSAW_TE_AVAILABLE:
@@ -67,6 +68,33 @@ def _shard_qk_norm(
         setattr(attention, name, own)
 
 
+def _shard_head_qk_norm(attention: Attention, n_shards: int) -> None:
+    """Give each of `n_shards` contiguous head groups of `attention` its own query and key norm.
+
+    Reproduces on one process the norms of :func:`_shard_qk_norm` for a
+    ``JChannel`` group of size `n_shards`, whose rank ``r`` holds heads
+    ``r * heads // n_shards`` to ``(r + 1) * heads // n_shards``.
+
+    Parameters
+    ----------
+    attention : Attention
+        Attention built with ``qk_norm=True``, modified in place.
+    n_shards : int
+        Number of head groups.
+    """
+    for name in ("q_norm", "k_norm"):
+        shared = getattr(attention, name)
+        own = HeadShardedLayerNorm(
+            attention.head_dim,
+            n_shards,
+            eps=shared.eps,
+            head_axis=-2 if attention.te else -3,
+            device=shared.weight.device,
+            dtype=shared.weight.dtype,
+        )
+        setattr(attention, name, own)
+
+
 class TransformerBlock(torch.nn.Module):
     """Pre-norm transformer block with windowed attention.
 
@@ -86,15 +114,23 @@ class TransformerBlock(torch.nn.Module):
         Device to place parameters on.
     qk_norm : bool, default: False
         Whether to normalize queries and keys in the attention.
+    norm_shards : int, default: 1
+        Size of the ``JChannel`` group of the distributed block to reproduce:
+        the layer norms normalize this many contiguous channel chunks
+        separately.
+    shard_qk_norm : bool, default: False
+        With `qk_norm` and more than one of `norm_shards`, give each of the
+        `norm_shards` head groups its own query and key norm, see
+        :func:`_shard_head_qk_norm`.
 
     Attributes
     ----------
     attention_block : jigsaw.modules.Attention
         Attention, including the query, key, value and output projections. Uses
         Transformer Engine if `USE_TE_DPA` is set, otherwise torch SDPA.
-    layer_norm1 : torch.nn.LayerNorm
+    layer_norm1 : beast.layers.sharded_norm.ShardedLayerNorm
         Layer norm applied to the input of `attention_block`.
-    layer_norm2 : torch.nn.LayerNorm
+    layer_norm2 : beast.layers.sharded_norm.ShardedLayerNorm
         Layer norm applied to the input of `.mlp`.
     mlp : beast.layers.mlp.MLP
         MLP after the attention.
@@ -109,6 +145,8 @@ class TransformerBlock(torch.nn.Module):
         dropout: float = 0.0,
         device: torch.device | None = None,
         qk_norm: bool = False,
+        norm_shards: int = 1,
+        shard_qk_norm: bool = False,
     ) -> None:
         super().__init__()
         self.in_dim = in_dim
@@ -129,9 +167,11 @@ class TransformerBlock(torch.nn.Module):
             qk_norm=qk_norm,
             attn_backend="te" if USE_TE_DPA else "sdpa",
         )
+        if qk_norm and shard_qk_norm and norm_shards > 1:
+            _shard_head_qk_norm(self.attention_block, norm_shards)
 
-        self.layer_norm1 = torch.nn.LayerNorm(self.out_dim, device=device)
-        self.layer_norm2 = torch.nn.LayerNorm(self.out_dim, device=device)
+        self.layer_norm1 = ShardedLayerNorm(self.out_dim, norm_shards, device=device)
+        self.layer_norm2 = ShardedLayerNorm(self.out_dim, norm_shards, device=device)
 
         self.mlp = mlp.MLP(self.out_dim, self.out_dim, self.out_dim, device=self.device)
 
@@ -175,6 +215,14 @@ class NiceTransformer(torch.nn.Module):
         Device to place parameters on.
     qk_norm : bool, default: False
         Whether to normalize queries and keys in the attention.
+    norm_shards : int, default: 1
+        Size of the ``JChannel`` group of the distributed block to reproduce:
+        the layer norms normalize this many contiguous channel chunks
+        separately.
+    shard_qk_norm : bool, default: False
+        With `qk_norm` and more than one of `norm_shards`, give each of the
+        `norm_shards` head groups its own query and key norm, see
+        :func:`_shard_head_qk_norm`.
 
     Attributes
     ----------
@@ -199,6 +247,8 @@ class NiceTransformer(torch.nn.Module):
         dropout: float = 0.0,
         device: torch.device | None = None,
         qk_norm: bool = False,
+        norm_shards: int = 1,
+        shard_qk_norm: bool = False,
     ) -> None:
         super().__init__()
         self.in_dim = in_dim
@@ -220,12 +270,14 @@ class NiceTransformer(torch.nn.Module):
             qk_norm=self.qk_norm,
             attn_backend="te" if USE_TE_DPA else "sdpa",
         )
+        if qk_norm and shard_qk_norm and norm_shards > 1:
+            _shard_head_qk_norm(self.attention_block, norm_shards)
 
         self.layer_norm1 = nice_norm.NiceNorm(
-            self.out_dim, self.noise_dim, device=device
+            self.out_dim, self.noise_dim, device=device, norm_shards=norm_shards
         ).to(self.device)
         self.layer_norm2 = nice_norm.NiceNorm(
-            self.out_dim, self.noise_dim, device=device
+            self.out_dim, self.noise_dim, device=device, norm_shards=norm_shards
         ).to(self.device)
 
         self.MLP = mlp.MLP(self.out_dim, self.out_dim, self.out_dim, device=self.device)

@@ -75,7 +75,15 @@ class Beast(torch.nn.Module):
         key norm instead of one shared by all heads. Needed to load models
         trained with jigsaw before the norms were shared (e.g. the
         ``BEAST-JUPITER-0.7B-1.8K`` checkpoints of August 2026), at the
-        ``JChannel`` size they were trained with.
+        ``JChannel`` size they were trained with. The single-process model
+        reproduces these norms if `norm_shards` is that size.
+    norm_shards : int, default: 1
+        Make the single-process model compute what a distributed model with a
+        ``JChannel`` group of this size computes: each layer norm normalizes
+        this many contiguous channel chunks separately, and, with `qk_norm`
+        and `shard_qk_norm`, each of this many contiguous head groups has its
+        own query and key norm. Must divide `embed_dim` and every entry of
+        `heads`. Only for the single-process model.
     bayesian : bool, default: False
         Whether the distributed layers are Bayesian.
     nice_norm : bool, default: False
@@ -176,6 +184,7 @@ class Beast(torch.nn.Module):
         # Norm
         qk_norm: bool = False,
         shard_qk_norm: bool = False,
+        norm_shards: int = 1,
         # Boolean flags
         bayesian: bool = False,
         nice_norm: bool = False,
@@ -219,6 +228,7 @@ class Beast(torch.nn.Module):
         self.bayesian = bayesian
         self.qk_norm = qk_norm
         self.shard_qk_norm = shard_qk_norm
+        self.norm_shards = norm_shards
         self.nice_norm = nice_norm
 
         self._build_model()
@@ -237,6 +247,9 @@ class Beast(torch.nn.Module):
         AssertionError
             If a window size is odd, or the width is not divisible by the size
             of `spatial_group` times the patch and window sizes.
+        ValueError
+            If `norm_shards` is more than 1 and the model is distributed, or
+            does not divide `embed_dim` and every entry of `heads`.
         """
         assert self.window_size_outer[0] % 2 == 0, (
             "window_outer[0] size must be divisible by 2"
@@ -274,6 +287,19 @@ class Beast(torch.nn.Module):
         )
 
         self._parallelism = self.dtp_group_size
+
+        if self.norm_shards > 1 and self._parallelism > 1:
+            raise ValueError(
+                f"norm_shards={self.norm_shards} is only supported by the "
+                f"single-process model, but the DTP group has {self._parallelism} ranks"
+            )
+        if self.embed_dim % self.norm_shards or any(
+            h % self.norm_shards for h in self.heads
+        ):
+            raise ValueError(
+                f"norm_shards={self.norm_shards} must divide embed_dim="
+                f"{self.embed_dim} and heads={list(self.heads)}"
+            )
 
         self.local_rank = self.dtp_group.rank() if self.dtp_group is not None else 0
 
@@ -658,6 +684,8 @@ class Beast(torch.nn.Module):
             {"noise_dim": self.noise_dim} if self.nice_norm else {}
         )
         block_kwargs["qk_norm"] = self.qk_norm
+        block_kwargs["norm_shards"] = self.norm_shards
+        block_kwargs["shard_qk_norm"] = self.shard_qk_norm
 
         self.transformer_1 = torch.nn.ModuleList(
             [

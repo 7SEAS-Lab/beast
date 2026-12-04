@@ -119,6 +119,16 @@ presets:
   `n * 2 * kernel_size * window_size_inner[1]`, where `n` is the size of the
   `JSpatial` process group.
 
+### Running a channel-sharded model on one device
+
+A model trained with a `JChannel` group of size `C` normalizes each rank's
+channel shard separately, so the single-process model computes a different
+function from the same weights. Set `norm_shards` to `C` to reproduce it:
+
+| Key | Type | Description |
+|-----|------|-------------|
+| `norm_shards` | `int` | Number of contiguous channel chunks that each layer norm of the single-process model normalizes separately. With `qk_norm` and `shard_qk_norm`, each of this many contiguous head groups also gets its own query and key norm, whose parameters then have shape `(norm_shards, head_dim)`. Must divide `embed_dim` and every entry of `heads`. Default `1`. A value above `1` with a `DTP` group of more than one rank raises a `ValueError`. |
+
 ## Environment variables
 
 These are read when `beast` is imported, so set them before the import. The

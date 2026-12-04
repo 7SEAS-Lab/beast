@@ -4,6 +4,7 @@ import torch
 import torch.distributed as dist
 
 from beast.layers import mlp
+from beast.layers.sharded_norm import ShardedLayerNorm
 
 
 class NiceNorm(torch.nn.Module):
@@ -21,11 +22,15 @@ class NiceNorm(torch.nn.Module):
         Device to place parameters on.
     dtype : torch.dtype, optional
         Data type of the parameters.
+    norm_shards : int, default: 1
+        Number of contiguous channel chunks normalized separately, as by a
+        :class:`DistributedNICENorm` over a ``JChannel`` group of this size.
 
     Attributes
     ----------
-    norm : torch.nn.LayerNorm
-        Layer norm over the last dimension, without learnable scale and shift.
+    norm : beast.layers.sharded_norm.ShardedLayerNorm
+        Layer norm over the last dimension, in `norm_shards` separate chunks,
+        without learnable scale and shift.
     shape : int
         Size of the normalized dimension, `normalized_dim`.
     shift_scale_mlp : beast.layers.mlp.MLP
@@ -40,11 +45,13 @@ class NiceNorm(torch.nn.Module):
         eps: float = 1e-5,
         device: torch.device | None = None,
         dtype: torch.dtype | None = None,
+        norm_shards: int = 1,
     ) -> None:
         super().__init__()
 
-        self.norm = torch.nn.LayerNorm(
+        self.norm = ShardedLayerNorm(
             normalized_dim,
+            norm_shards,
             eps=eps,
             device=device,
             dtype=dtype,

@@ -11,6 +11,7 @@ from test_dataset import (
 )
 
 from beast.data.dataloader import get_dataloader, get_dummy_dataloader
+from beast.data.era5 import ERA5Distributed
 
 
 def create_mock_config() -> dict[str, Any]:
@@ -409,3 +410,32 @@ class TestDataLoader:
             (n_time - config_dict["data"]["dt"])
             / (config_dict["training"]["batch_size"] * dp_size)
         )
+
+    def test_dataloader_channel_layout_shards(
+        self, tmp_path_factory: TempPathFactory
+    ) -> None:
+        """``data.channel_layout_shards`` reaches the dataset."""
+        config_dict = create_mock_config()
+        n_features, n_lat, n_lon, n_masks = 8, 12, 24, 3
+        config_dict["data"]["train_time_range"] = ["2024-01-01", "2024-01-06"]
+        config_dict["data"]["channel_layout_shards"] = 2
+
+        data_path = tmp_path_factory.mktemp("data")
+        config_dict["data"]["data_path"] = generate_mock_zarr_data(
+            (data_path / "test_data.zarr"), 48, n_features, n_lat, n_lon
+        )
+        config_dict["data"]["constant_masks_path"] = data_path
+        config_dict["data"]["constant_masks"] = generate_mock_masks(
+            data_path, n_lat, n_lon, n_masks
+        )
+        config_dict["data"]["normalization_dir"] = data_path
+        generate_mock_normalization(data_path, n_features)
+
+        train_loader = get_dataloader(config_dict, 0, 1, 0, 1, mode="train")
+        dataset = train_loader.dataset
+        assert isinstance(dataset, ERA5Distributed)
+        assert dataset.channel_layout_shards == 2
+        x, y = dataset[0]
+        # Three masks split 2 + 1, so the second shard is padded by one channel
+        assert x.shape[0] == n_features + n_masks + 1
+        assert y.shape[0] == n_features

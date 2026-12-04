@@ -149,6 +149,7 @@ def get_dataloader(
             transform=transform,
             target_transform=target_transform,
             dsync_access=DSYNC_INIT,
+            channel_layout_shards=config_dict["data"].get("channel_layout_shards", 1),
             **kwargs,
         )
     else:

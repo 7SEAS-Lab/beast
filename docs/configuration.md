@@ -27,6 +27,7 @@ raises a `KeyError` when the loader is built, and unknown keys are ignored.
 | `num_workers` | `int` | Worker processes of the data loader. Must be at least 1. |
 | `prefetch_factor` | `int` | Batches loaded in advance by each worker. |
 | `n_variables`, `xlat`, `xlon` | `int` | Shape of the random data of {func}`~beast.data.dataloader.get_dummy_dataloader`. Default to the ERA5 sizes 84, 721 and 1440. `dt` defaults to 6 there. |
+| `channel_layout_shards` | `int` | `1` or `2`. With `2`, a single rank emits the channel layout of a `JChannel` group of size 2, see [Running a channel-sharded model on one device](#running-a-channel-sharded-model-on-one-device). Default `1`. |
 
 Any other `mode` than `"train"` and `"validation"` uses the whole time range of the
 data.
@@ -128,6 +129,14 @@ function from the same weights. Set `norm_shards` to `C` to reproduce it:
 | Key | Type | Description |
 |-----|------|-------------|
 | `norm_shards` | `int` | Number of contiguous channel chunks that each layer norm of the single-process model normalizes separately. With `qk_norm` and `shard_qk_norm`, each of this many contiguous head groups also gets its own query and key norm, whose parameters then have shape `(norm_shards, head_dim)`. Must divide `embed_dim` and every entry of `heads`. Default `1`. A value above `1` with a `DTP` group of more than one rank raises a `ValueError`. |
+
+The model also expects its inputs and targets in the channel layout of the
+ranks it was trained on. For `C = 2`, set `channel_layout_shards` in the `data`
+section to 2:
+
+| Key | Type | Description |
+|-----|------|-------------|
+| `channel_layout_shards` | `int` | Number of `JChannel` ranks whose channel layout a single rank emits, `1` or `2`. With `2`, inputs, targets and the weights of {meth}`~beast.data.era5.ERA5Distributed.get_feature_weights` are the items of ranks 0 and 1 of a `DTP` group of size 2, concatenated along the channels, over the whole grid: each half holds its variables for every timestep, the inputs also its constant masks, and the second half its zero padding. {meth}`~beast.data.era5.ERA5Distributed.to_natural_order` and {meth}`~beast.data.era5.ERA5Distributed.list_from_output` return outputs in the variable order of the data, and {meth}`~beast.data.era5.ERA5Distributed.input_from_list` takes timesteps in that order. Also accepted by {class}`~beast.data.era5.EWBEra5`. Default `1`. A value other than `1` or `2`, or `2` with a `DTP` group of more than one rank, raises a `ValueError`. |
 
 ## Environment variables
 

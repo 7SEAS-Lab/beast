@@ -371,6 +371,29 @@ def _forward(model: torch.nn.Module, x: torch.Tensor, bayesian: bool) -> torch.T
     return out
 
 
+def _perturb_shards(model: torch.nn.Module, rank: int, shard_qk_norm: bool) -> None:
+    """Make every shard differ, but keep the norms replicated over JChannel equal."""
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            replicated = "_norm." in name and "attention_block" in name
+            torch.manual_seed(100 + (0 if replicated and not shard_qk_norm else rank))
+            p.add_(0.1 * torch.randn_like(p))
+
+
+def _gather_output(
+    out_local: torch.Tensor,
+    spatial_group: dist.ProcessGroup,
+    channel_group: dist.ProcessGroup,
+) -> torch.Tensor:
+    """Gather the output shards of a ``[1, 1, 2, 2]`` mesh into the full output."""
+    gathered = out_local.detach()
+    for group, dim in ((spatial_group, -1), (channel_group, -3)):
+        parts = [torch.empty_like(gathered) for _ in range(2)]
+        dist.all_gather(parts, gathered.contiguous(), group=group)
+        gathered = torch.cat(parts, dim=dim)
+    return gathered
+
+
 # JSpatial is 2: gloo cannot run the halo exchange of DistributedRoll within one rank.
 @pytest.mark.dist(4)
 @pytest.mark.parametrize("variant", MERGE_VARIANTS)
@@ -396,12 +419,7 @@ def test_merged_channel_shards_match_distributed_model(
     if bayesian:
         convert_jigsaw_vi(model, channel_group, spatial_group)
         model.return_log_probs = False  # type: ignore[assignment]
-    # Make every shard differ, but keep the norms replicated over JChannel equal.
-    with torch.no_grad():
-        for name, p in model.named_parameters():
-            replicated = "_norm." in name and "attention_block" in name
-            torch.manual_seed(100 + (0 if replicated and not shard_qk_norm else rank))
-            p.add_(0.1 * torch.randn_like(p))
+    _perturb_shards(model, rank, shard_qk_norm)
     model = wrap_ddp(model, device_id=None, ddp_group=mesh["DDP"]).eval()
     assert parameter_names_from_state_dict(model.state_dict()) == [
         n for n, _ in model.named_parameters()
@@ -457,11 +475,7 @@ def test_merged_channel_shards_match_distributed_model(
                     p.fill_(-30.0)
 
     out_local = _forward(model, x_local, bayesian)
-    gathered = out_local.detach()
-    for group, dim in ((spatial_group, -1), (channel_group, -3)):
-        parts = [torch.empty_like(gathered) for _ in range(2)]
-        dist.all_gather(parts, gathered.contiguous(), group=group)
-        gathered = torch.cat(parts, dim=dim)
+    gathered = _gather_output(out_local, spatial_group, channel_group)
     out = _forward(seq, x, bayesian)
     torch.testing.assert_close(out, gathered, rtol=1e-4, atol=1e-5)
 
@@ -486,6 +500,77 @@ def test_merged_channel_shards_match_distributed_model(
         torch.testing.assert_close(
             value, stepped[f"module.{key}"], rtol=1e-4, atol=1e-5, msg=key
         )
+
+
+@pytest.mark.dist(4)
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        pytest.param(
+            dict(nice_norm=True, qk_norm=True, shard_qk_norm=True),
+            id="nice-sharded-qk",
+        ),
+        pytest.param(dict(nice_norm=False, qk_norm=True), id="qk"),
+    ],
+)
+def test_transplant_merged_channel_shards_into_single_process_model(
+    overrides: dict[str, Any],
+    device: torch.device,
+    shared_tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path,
+) -> None:
+    """A shard does not transplant into the single-process model, the merged shards do."""
+    config = small_beast_config(**overrides)
+    mesh = create_process_mesh_dict(mesh_dims=[1, 1, 2, 2])
+    channel_group, spatial_group = mesh["JChannel"], mesh["JSpatial"]
+    rank = channel_group.rank()
+
+    torch.manual_seed(0)
+    model: torch.nn.Module = Beast(
+        **config,
+        device=device,
+        dtp_group=mesh["DTP"],
+        channel_group=channel_group,
+        spatial_group=spatial_group,
+    )
+    _perturb_shards(model, rank, config.get("shard_qk_norm", False))
+    model = wrap_ddp(model, device_id=None, ddp_group=mesh["DDP"]).eval()
+    path = save_checkpoint(str(shared_tmp_path), model, None, 0, None, 0.0)
+    dist.barrier()
+
+    torch.manual_seed(1)
+    seq = Beast(**config, norm_shards=2, device=device).eval()
+    with pytest.raises(TransplantLayoutError, match="merge_channel_shards"):
+        transplant_weights(seq, path)
+
+    merged = merge_channel_shards(
+        [
+            load_checkpoint(path.replace(f"jc{rank}", f"jc{r}"), device)[
+                "model_state_dict"
+            ]
+            for r in (0, 1)
+        ]
+    )
+    torch.save({"model_state_dict": merged}, tmp_path / "merged.pt")
+    loaded = transplant_weights(seq, str(tmp_path / "merged.pt"), device)
+
+    torch.manual_seed(2)
+    x = torch.randn(
+        2, config["in_channels"], config["height"], config["width"], device=device
+    )
+    x_local = x.chunk(2, dim=1)[rank].chunk(2, dim=-1)[spatial_group.rank()]
+    with torch.no_grad():
+        gathered = _gather_output(
+            _forward(model, x_local, False), spatial_group, channel_group
+        )
+        out = _forward(seq, x, False)
+    torch.testing.assert_close(out, gathered, rtol=1e-4, atol=1e-5)
+
+    vi.utils.convert.ban_convert(NiceNorm, ban_mode="submodule")
+    vi.convert_to_vimodule(seq, keep_weights=True)
+    assert any(name.endswith("_mean") for name, _ in seq.named_parameters())
+    verify_transplant(seq, loaded)
+    _assert_transplanted(seq, {k.removeprefix("module."): v for k, v in merged.items()})
 
 
 def _shard(w: torch.Tensor, b: torch.Tensor) -> dict[str, torch.Tensor]:

@@ -248,7 +248,10 @@ def transplant_weights(
     ------
     TransplantLayoutError
         If the keys or shapes of the model state differ from those of `model`,
-        which is then left unchanged.
+        which is then left unchanged. To transplant the ``JChannel`` shards
+        of a checkpoint into a single-process model, merge them with
+        :func:`merge_channel_shards` and build the model with ``norm_shards``
+        equal to the number of shards.
     """
     checkpoint = load_checkpoint(checkpoint_file, map_location=map_location)
     state_dict = {
@@ -276,8 +279,10 @@ def transplant_weights(
         raise TransplantLayoutError(
             f"{checkpoint_file} does not match the layout of the model: "
             f"{'; '.join(problems)}. It was probably written with a different "
-            "number of JChannel ranks: merge its channel shards to the layout "
-            "of the model, or check the model configuration."
+            "number of JChannel ranks: merge its channel shards with "
+            "beast.checkpoint.merge_channel_shards and transplant them into the "
+            "single-process model built with norm_shards equal to the number of "
+            "shards, or check the model configuration."
         )
     model.load_state_dict(state_dict, strict=True)
     return state_dict

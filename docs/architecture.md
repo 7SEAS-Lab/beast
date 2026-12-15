@@ -65,8 +65,11 @@ verify_transplant(model, state_dict)
 Each rank loads the checkpoint file of its own `JChannel` shard, so the
 checkpoint must have been written with as many `JChannel` ranks as the model
 has. Otherwise {class}`~beast.checkpoint.TransplantLayoutError` names the keys
-and shapes that differ; merge the channel shards of the checkpoint to the
-layout of the model first.
+and shapes that differ. To transplant the checkpoint of `C` `JChannel` ranks
+into a single-process model, merge its shards with
+{func}`~beast.checkpoint.merge_channel_shards`, save the result under the key
+`model_state_dict`, and build the model with `norm_shards=C`, see
+[Running a channel-sharded model on one device](configuration.md#running-a-channel-sharded-model-on-one-device).
 
 ## Parallelism
 

@@ -7,6 +7,7 @@ from typing import Any, Tuple, cast
 
 import torch
 import torch.distributed as dist
+import torch_blue.vi as vi
 from torch.nn.parallel import DistributedDataParallel as DDP
 
 from beast.comm import get_process_group
@@ -280,3 +281,68 @@ def transplant_weights(
         )
     model.load_state_dict(state_dict, strict=True)
     return state_dict
+
+
+def verify_transplant(
+    model: torch.nn.Module, state_dict: dict[str, torch.Tensor]
+) -> None:
+    """Check that the parameters of `model` hold the transplanted weights.
+
+    A variational parameter is compared with the source tensor of its
+    variable if it is the primary parameter of its distribution, such as
+    ``<module>._weight_mean`` with ``<module>.weight``, and skipped otherwise,
+    such as the spread ``<module>._weight_log_std``. A parameter that was not
+    converted is compared with the source tensor of the same name. The source
+    tensors are cast to the dtype and device of the parameter and compared
+    exactly.
+
+    With an initialized process group, this is collective over the default
+    group: every rank calls it, and every rank raises if any rank fails.
+
+    Parameters
+    ----------
+    model : torch.nn.Module
+        Model after :func:`transplant_weights`, converted to a Bayesian model
+        or not, not wrapped in DDP.
+    state_dict : dict[str, torch.Tensor]
+        Source state dict returned by :func:`transplant_weights`.
+
+    Raises
+    ------
+    RuntimeError
+        If a parameter differs from its source tensor or has none, on any rank.
+    """
+    failed = []
+    for prefix, module in model.named_modules(remove_duplicate=False):
+        dot = f"{prefix}." if prefix else ""
+        # Maps the variational parameters to their variable, or None for spreads.
+        variables: dict[str, str | None] = {}
+        if isinstance(module, vi.VIModule) and module.random_variables is not None:
+            for var in module.random_variables:
+                distribution = module.variational_distribution[var]
+                if distribution is None:
+                    continue
+                for parameter in distribution.distribution_parameters:
+                    name = module.variational_parameter_name(var, parameter)
+                    primary = parameter == distribution.primary_parameter
+                    variables[name] = var if primary else None
+        for name, tensor in module.named_parameters(recurse=False):
+            source = variables.get(name, name)
+            if source is None:
+                continue
+            expected = state_dict.get(dot + source)
+            if expected is None or not torch.equal(
+                expected.to(device=tensor.device, dtype=tensor.dtype), tensor
+            ):
+                failed.append(dot + name)
+
+    total = len(failed)
+    if dist.is_initialized():
+        counts = [0] * dist.get_world_size()
+        dist.all_gather_object(counts, total)
+        total = sum(counts)
+    if total:
+        raise RuntimeError(
+            f"{total} parameter(s) on all ranks differ from the transplanted "
+            f"weights or have none, {len(failed)} on this rank, e.g. {failed[:5]}."
+        )

@@ -1,10 +1,14 @@
+import copy
 import pathlib
+import re
 from collections.abc import Callable
 from typing import Any
 
 import pytest
 import torch
 import torch.distributed as dist
+import torch_blue.vi as vi
+from conftest import transplanted_parameters
 from small_models import SMALL_BEAST_OVERRIDES, small_beast_config
 
 from beast.checkpoint import (
@@ -14,6 +18,7 @@ from beast.checkpoint import (
     load_state_dict,
     save_checkpoint,
     transplant_weights,
+    verify_transplant,
 )
 from beast.comm import create_process_mesh_dict, get_process_group, wrap_ddp
 from beast.model import Beast, convert_jigsaw_vi, get_model
@@ -179,8 +184,18 @@ def _small_beast(seed: int, device: torch.device, **overrides: Any) -> Beast:
     return Beast(**small_beast_config(**overrides), dropout=1e-1, device=device)
 
 
+def _assert_transplanted(
+    model: torch.nn.Module, source: dict[str, torch.Tensor]
+) -> None:
+    """Compare the means and unconverted parameters of `model` with `source`."""
+    transplanted = transplanted_parameters(model)
+    assert transplanted.keys() == source.keys()
+    for name, tensor in source.items():
+        assert torch.equal(transplanted[name], tensor), name
+
+
 @pytest.mark.parametrize("ddp_prefix", [False, True])
-def test_transplant_weights_loads_every_tensor(
+def test_transplant_weights_round_trip(
     tmp_path: pathlib.Path, device: torch.device, ddp_prefix: bool
 ) -> None:
     source = _small_beast(0, device)
@@ -189,12 +204,47 @@ def test_transplant_weights_loads_every_tensor(
     torch.save({"model_state_dict": state}, tmp_path / "cp.pt")
 
     model = _small_beast(1, device)
-    transplant_weights(model, str(tmp_path / "cp.pt"))
+    loaded = transplant_weights(model, str(tmp_path / "cp.pt"))
 
-    loaded = model.state_dict()
     assert loaded.keys() == source.state_dict().keys()
     for key, tensor in source.state_dict().items():
-        assert torch.equal(loaded[key], tensor), key
+        assert torch.equal(model.state_dict()[key], tensor), key
+    verify_transplant(model, loaded)
+
+    vi.convert_to_vimodule(model, keep_weights=True)
+    verify_transplant(model, loaded)
+    _assert_transplanted(model, dict(source.named_parameters(remove_duplicate=False)))
+
+
+@pytest.mark.dist(4)
+@pytest.mark.parametrize("mesh_dims", [[1, 1, 2, 2], [2, 1, 1, 2]])
+@pytest.mark.parametrize("nice_norm", [False, True])
+def test_dist_transplant_weights_round_trip(
+    shared_tmp_path: pathlib.Path,
+    device: torch.device,
+    mesh_dims: list[int],
+    nice_norm: bool,
+) -> None:
+    """Each rank transplants its shard and keeps it as the means."""
+    groups = create_process_mesh_dict(mesh_dims=mesh_dims, device_type=device.type)
+    mesh = {
+        "dtp_group": groups["DTP"],
+        "channel_group": groups["JChannel"],
+        "spatial_group": groups["JSpatial"],
+        "nice_norm": nice_norm,
+    }
+    source = _small_beast(0, device, **mesh)
+    path = save_checkpoint(str(shared_tmp_path), source, None, 0, None, 0.0)
+    dist.barrier()
+
+    model = _small_beast(1, device, **mesh)
+    loaded = transplant_weights(model, path)
+    for key, tensor in source.state_dict().items():
+        assert torch.equal(model.state_dict()[key], tensor), key
+
+    convert_jigsaw_vi(model, groups["JChannel"], groups["JSpatial"], keep_weights=True)
+    verify_transplant(model, loaded)
+    _assert_transplanted(model, dict(source.named_parameters(remove_duplicate=False)))
 
 
 def _rename_first_key(state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
@@ -225,3 +275,55 @@ def test_transplant_weights_rejects_other_layout(
 
     for key, tensor in model.state_dict().items():
         assert torch.equal(tensor, before[key]), key
+
+
+def _converted_sequential(
+    dtype: torch.dtype = torch.float32,
+) -> tuple[torch.nn.Module, dict[str, torch.Tensor]]:
+    set_all_seeds(0)
+    source = torch.nn.Sequential(
+        torch.nn.Linear(4, 3), torch.nn.LayerNorm(3), torch.nn.Linear(3, 2)
+    )
+    model = copy.deepcopy(source).to(dtype)
+    vi.convert_to_vimodule(model, keep_weights=True)
+    return model, source.state_dict()
+
+
+def test_verify_transplant_casts_source_to_parameter_dtype() -> None:
+    model, source = _converted_sequential(torch.bfloat16)
+    assert not torch.equal(
+        model.get_parameter("0._weight_mean").float(), source["0.weight"]
+    )
+    verify_transplant(model, source)
+
+
+def test_verify_transplant_detects_changed_weight() -> None:
+    model, source = _converted_sequential()
+    with torch.no_grad():
+        model.get_parameter("2._weight_mean")[0, 0] += 1
+
+    with pytest.raises(RuntimeError, match=r"\['2\._weight_mean'\]"):
+        verify_transplant(model, source)
+
+
+@pytest.mark.parametrize(
+    ("key", "parameter"),
+    [("0.bias", "0._bias_mean"), ("1.weight", "1.weight")],
+)
+def test_verify_transplant_detects_missing_source(key: str, parameter: str) -> None:
+    model, source = _converted_sequential()
+    del source[key]
+
+    with pytest.raises(RuntimeError, match=re.escape(f"['{parameter}']")):
+        verify_transplant(model, source)
+
+
+@pytest.mark.dist()
+def test_verify_transplant_raises_on_every_rank() -> None:
+    model, source = _converted_sequential()
+    if dist.get_rank() == 0:
+        with torch.no_grad():
+            model.get_parameter("0._bias_mean")[0] += 1
+
+    with pytest.raises(RuntimeError, match="1 parameter"):
+        verify_transplant(model, source)

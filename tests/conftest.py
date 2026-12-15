@@ -1,5 +1,6 @@
 import os
 import pathlib
+import re
 import warnings
 from collections.abc import Callable, Generator
 from typing import Any
@@ -130,3 +131,16 @@ def shared_tmp_path(tmp_path_factory: pytest.TempPathFactory) -> pathlib.Path:
         tmp_path = tmp_path_factory.mktemp("test_data")
     shared_path: pathlib.Path = comm.bcast(tmp_path, root=0)
     return shared_path
+
+
+def transplanted_parameters(model: torch.nn.Module) -> dict[str, torch.Tensor]:
+    """Map every parameter of a converted model to the deterministic name it came from.
+
+    A variational mean ``<module>._<var>_mean`` maps to ``<module>.<var>``, a
+    parameter that was not converted keeps its name, spreads are left out.
+    """
+    return {
+        re.sub(r"\._(\w+)_mean$", r".\1", name): parameter
+        for name, parameter in model.named_parameters(remove_duplicate=False)
+        if not name.endswith("_log_std")
+    }

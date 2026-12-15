@@ -35,6 +35,12 @@ class ERA5Distributed(Dataset):
     number of channels, constant masks are moved between the halves and the
     second half is zero-padded, so that both halves have the same size.
 
+    A single rank can emit the channel layout of two ranks with
+    `channel_layout_shards`, for a model trained with a ``JChannel`` group of
+    size 2 that runs on one process: inputs, targets and loss weights are the
+    items of ranks 0 and 1 of a ``DTP`` group of size 2, concatenated along the
+    channels, over the whole grid. All variables are read once and permuted.
+
     Parameters
     ----------
     pg_rank : int
@@ -70,6 +76,8 @@ class ERA5Distributed(Dataset):
     rollout : int, default: 1
         Number of rollout steps. The target holds ``n_out_timesteps * rollout``
         timesteps.
+    channel_layout_shards : {1, 2}, default: 1
+        Number of channel ranks whose layout a single rank emits, see above.
 
     Attributes
     ----------
@@ -81,6 +89,9 @@ class ERA5Distributed(Dataset):
         Size of the ``DTP`` process group, `pg_size`.
     dtp_rank : int
         Rank in the ``DTP`` process group, `pg_rank`.
+    channel_layout_shards : int
+        Number of channel ranks whose layout this rank emits,
+        `channel_layout_shards`.
     datapath : str
         Path to the zarr directory, `data_path`.
     years : Tuple[str, str] or None
@@ -109,6 +120,12 @@ class ERA5Distributed(Dataset):
         Range of longitudes loaded by this rank.
     input_pad_oddrank, output_pad_oddrank : int
         Channels of zero padding appended to inputs and targets on odd ranks.
+
+    Raises
+    ------
+    ValueError
+        If `channel_layout_shards` is not 1 or 2, or is 2 with a ``DTP`` group
+        of more than one rank.
     """
 
     def __init__(
@@ -128,7 +145,18 @@ class ERA5Distributed(Dataset):
         transform: Callable | None = None,
         target_transform: Callable | None = None,
         rollout: int = 1,
+        channel_layout_shards: int = 1,
     ):
+        if channel_layout_shards not in (1, 2):
+            raise ValueError(
+                f"channel_layout_shards must be 1 or 2, got {channel_layout_shards}"
+            )
+        if channel_layout_shards > 1 and pg_size > 1:
+            raise ValueError(
+                f"channel_layout_shards={channel_layout_shards} needs a DTP group "
+                f"of one rank, got {pg_size}"
+            )
+        self.channel_layout_shards = channel_layout_shards
         self.dt = dt
         self.in_timesteps = n_in_timesteps
         self.out_timesteps = n_out_timesteps
@@ -228,58 +256,11 @@ class ERA5Distributed(Dataset):
         if self.dtp_size > 1:
             row, col = self.dtp_rank % 2, self.dtp_rank // 2
             # rank 0: [0,0], rank 1 = [1,0], rank 2 = [0,1], rank 3 = [1,1]
-            if row == 0:
-                self.in_var = (
-                    0,
-                    (
-                        self.n_variables // 2
-                        if self.n_variables % 2 == 0
-                        else self.n_variables // 2 + 1
-                    ),
-                )
-            else:
-                self.in_var = (
-                    (
-                        self.n_variables // 2
-                        if self.n_variables % 2 == 0
-                        else self.n_variables // 2 + 1
-                    ),
-                    self.n_variables,
-                )
-
-            # We split the channels into two ranks; however, if we have an odd number of channels this will
-            # result in rank 0 having one more variable.
-            # since we do this for each timestep we accumulate an inbalance in the rank=1 channel group
-            input_inbalance = (self.n_variables % 2) * self.in_timesteps
-            output_inbalance = (self.n_variables % 2) * self.out_timesteps
-            # We can use the constant masks to counteract this
-            # First, we compute how many masks we can add to rank=1 channel group to counteract the imbalance
-            self.input_pad_oddrank = 0
-            self.output_pad_oddrank = output_inbalance
-
-            # Two cases:
-            # If we have more masks then the inbalance, we need to distribute the remaining masks evenly accross channel ranks
-            if (self.n_masks - input_inbalance) >= 0:
-                remaining_masks = self.n_masks - input_inbalance
-                if row == 0:
-                    self.in_masks = (0, remaining_masks - remaining_masks // 2)
-                else:
-                    self.in_masks = (
-                        remaining_masks - remaining_masks // 2,
-                        self.n_masks,
-                    )
-
-                if remaining_masks % 2 == 1:
-                    self.input_pad_oddrank = 1
-
-            # If we have fewer masks then the imbalance, we need to pad on rank 1
-            else:
-                if row == 0:
-                    self.in_masks = (0, 0)
-                else:
-                    self.in_masks = (0, self.n_masks)
-
-                self.input_pad_oddrank = input_inbalance - self.n_masks
+            self.in_var, self.in_masks, self.input_pad_oddrank = self._channel_split(
+                row
+            )
+            # The extra variable of rank 0 is padded once per output timestep
+            self.output_pad_oddrank = (self.n_variables % 2) * self.out_timesteps
 
             # split into 2 "longitude" pieces for 4-way parallel and 4 for 8-way
             self.in_out_xlon = (
@@ -294,6 +275,134 @@ class ERA5Distributed(Dataset):
             self.in_out_xlon = (0, self.xlon)
             self.input_pad_oddrank = 0
             self.output_pad_oddrank = 0
+            if self.channel_layout_shards == 2:
+                self._input_index = self._layout_index(self.in_timesteps, True)
+                self._target_index = self._layout_index(
+                    self.out_timesteps * self.rollout, False
+                )
+
+    def _channel_split(self, row: int) -> tuple[tuple[int, int], tuple[int, int], int]:
+        """Return the variables and masks of one channel half, and the input padding of the second half.
+
+        Parameters
+        ----------
+        row : int
+            The channel half, 0 or 1.
+
+        Returns
+        -------
+        in_var : tuple[int, int]
+            Range of variables of the half.
+        in_masks : tuple[int, int]
+            Range of constant masks of the half.
+        input_pad : int
+            Channels of zero padding appended to the inputs of the second half.
+        """
+        half = self.n_variables - self.n_variables // 2
+        in_var = (0, half) if row == 0 else (half, self.n_variables)
+
+        # With an odd number of variables, rank 0 holds one more per input
+        # timestep. The masks counteract this imbalance as far as they can.
+        input_inbalance = (self.n_variables % 2) * self.in_timesteps
+        remaining_masks = self.n_masks - input_inbalance
+        if remaining_masks >= 0:
+            # Distribute the remaining masks evenly across the channel halves
+            split = remaining_masks - remaining_masks // 2
+            in_masks = (0, split) if row == 0 else (split, self.n_masks)
+            input_pad = remaining_masks % 2
+        else:
+            # Fewer masks than the imbalance: pad the second half
+            in_masks = (0, 0) if row == 0 else (0, self.n_masks)
+            input_pad = input_inbalance - self.n_masks
+        return in_var, in_masks, input_pad
+
+    def _layout_index(self, steps: int, with_masks: bool) -> torch.Tensor:
+        """Return, for each channel of the two-rank layout, its index in the natural layout.
+
+        The natural layout stacks all variables of each timestep, then the
+        masks if `with_masks`, then one zero channel that every padding
+        channel points to.
+
+        Parameters
+        ----------
+        steps : int
+            Number of timesteps.
+        with_masks : bool
+            Whether the layout is an input, with masks and input padding, or a
+            target, with output padding.
+
+        Returns
+        -------
+        torch.Tensor
+            Indices into the natural layout, one per channel of the layout of
+            ranks 0 and 1 concatenated.
+        """
+        n_vars = self.n_variables
+        zero = steps * n_vars + (self.n_masks if with_masks else 0)
+        index: list[int] = []
+        for row in (0, 1):
+            in_var, in_masks, input_pad = self._channel_split(row)
+            for t in range(steps):
+                index += range(t * n_vars + in_var[0], t * n_vars + in_var[1])
+            if with_masks:
+                index += range(
+                    steps * n_vars + in_masks[0], steps * n_vars + in_masks[1]
+                )
+                pad = input_pad
+            else:
+                pad = (n_vars % 2) * self.out_timesteps
+            if row == 1:
+                index += [zero] * pad
+        return torch.tensor(index)
+
+    def _shard_layout(self, sample: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
+        """Permute a natural layout sample into the two-rank layout.
+
+        Parameters
+        ----------
+        sample : torch.Tensor
+            Sample in the natural layout of :meth:`_layout_index`, without the
+            zero channel, of shape ``(..., channels, xlat, xlon)``.
+        index : torch.Tensor
+            Indices from :meth:`_layout_index`.
+
+        Returns
+        -------
+        torch.Tensor
+            The sample in the layout of ranks 0 and 1 concatenated.
+        """
+        zero = sample.new_zeros(*sample.shape[:-3], 1, *sample.shape[-2:])
+        return torch.cat([sample, zero], dim=-3).index_select(
+            -3, index.to(sample.device)
+        )
+
+    def to_natural_order(self, sample: torch.Tensor) -> torch.Tensor:
+        """Reorder a target or model output into the variable order of the data.
+
+        With two layout shards, the padding is dropped and the channels become
+        all variables of the first timestep, then of the second, and so on.
+        With one, `sample` is returned unchanged.
+
+        Parameters
+        ----------
+        sample : torch.Tensor
+            Target or output, of shape ``(..., channels, xlat, xlon)``, with
+            any number of timesteps.
+
+        Returns
+        -------
+        torch.Tensor
+            The reordered sample, with ``n_variables`` channels per timestep.
+        """
+        if self.channel_layout_shards == 1:
+            return sample
+        pad = (self.n_variables % 2) * self.out_timesteps
+        steps = (sample.shape[-3] - pad) // self.n_variables
+        # The padding points past the variables, so it sorts last
+        index = torch.argsort(self._layout_index(steps, False))
+        return sample.index_select(
+            -3, index[: steps * self.n_variables].to(sample.device)
+        )
 
     def __len__(self) -> int:
         """Return the number of samples that have a complete input and target.
@@ -389,7 +498,6 @@ class ERA5Distributed(Dataset):
         input_list = self._get_sample_list(idx, steps=self.in_timesteps)
         input_list.append(self._get_constant_masks().to(self.dtype))
         input = torch.cat(input_list, dim=0)
-        input = self._padsample(input, self.input_pad_oddrank)
 
         # Output data
         target_idx = idx + self.in_timesteps * (self.dt // SUBSAMPLING_FACTOR)
@@ -398,7 +506,12 @@ class ERA5Distributed(Dataset):
             target_idx, steps=self.out_timesteps * self.rollout
         )
         target = torch.cat(target_list, dim=0)
-        target = self._padsample(target, self.output_pad_oddrank)
+        if self.channel_layout_shards == 2:
+            input = self._shard_layout(input, self._input_index)
+            target = self._shard_layout(target, self._target_index)
+        else:
+            input = self._padsample(input, self.input_pad_oddrank)
+            target = self._padsample(target, self.output_pad_oddrank)
 
         if self.transform is not None:
             input = self.transform(input)
@@ -427,6 +540,9 @@ class ERA5Distributed(Dataset):
     def get_feature_weights(self, channel_rank: int, sst_idx: int = 4) -> torch.Tensor:
         """Return per-feature loss weights that mask SST over land.
 
+        With two layout shards, the weights of both channel halves are
+        concatenated, as for the target.
+
         Parameters
         ----------
         channel_rank : int
@@ -441,18 +557,26 @@ class ERA5Distributed(Dataset):
             Weights of shape ``(channel shard * n_out_timesteps, xlat, longitude
             shard)``, 1 everywhere except 0 for SST over land.
         """
-        feature_weights = torch.ones(
-            (self.in_var[1] - self.in_var[0]) * self.out_timesteps,
-            self.xlat,
-            self.in_out_xlon[1] - self.in_out_xlon[0],
-        )
-        if channel_rank == 0:
-            for i in range(self.out_timesteps):
-                feature_weights[i * (self.in_var[1] - self.in_var[0]) + sst_idx] = (
-                    1 - self._get_land_sea_mask(folder_path=self.mask_path)
-                )
+        if self.channel_layout_shards == 2:
+            in_vars = [self._channel_split(row)[0] for row in (0, 1)]
+        else:
+            in_vars = [self.in_var]
 
-        return feature_weights
+        weights = []
+        for row, in_var in enumerate(in_vars):
+            n_vars = in_var[1] - in_var[0]
+            feature_weights = torch.ones(
+                n_vars * self.out_timesteps,
+                self.xlat,
+                self.in_out_xlon[1] - self.in_out_xlon[0],
+            )
+            if channel_rank == 0 and row == 0:
+                sea = 1 - self._get_land_sea_mask(folder_path=self.mask_path)
+                for i in range(self.out_timesteps):
+                    feature_weights[i * n_vars + sst_idx] = sea
+            weights.append(feature_weights)
+
+        return torch.cat(weights)
 
     def _get_land_sea_mask(
         self, folder_path: str, sst_mask_name: str = "sst_mask.npy"
@@ -507,13 +631,14 @@ class ERA5Distributed(Dataset):
         """Build a model input from a list of timesteps.
 
         The last `in_timesteps` entries are concatenated along the channel
-        dimension, followed by the constant masks, and padded as in
-        :meth:`__getitem__`.
+        dimension, followed by the constant masks, and padded or, with two
+        layout shards, permuted as in :meth:`__getitem__`.
 
         Parameters
         ----------
         sample_list : list[torch.Tensor]
             Batched timesteps, each ``(batch, channel shard, xlat, longitude shard)``.
+            With two layout shards, each holds all variables in data order.
 
         Returns
         -------
@@ -525,6 +650,8 @@ class ERA5Distributed(Dataset):
         cmasks = self._get_constant_masks().unsqueeze(0).repeat(batch_dim, 1, 1, 1)
         input_samples.append(cmasks.to(self.dtype))
         input = torch.cat(input_samples, dim=-3)
+        if self.channel_layout_shards == 2:
+            return self._shard_layout(input, self._input_index)
         return self._padsample(input, self.input_pad_oddrank)
 
     def list_from_output(
@@ -546,13 +673,15 @@ class ERA5Distributed(Dataset):
         -------
         list[torch.Tensor]
             One tensor per output timestep, moved to the CPU so that long
-            rollouts do not fill up GPU memory.
+            rollouts do not fill up GPU memory. With two layout shards, each
+            holds all variables in data order, see :meth:`to_natural_order`.
         """
         # Output shape: LSN, LBS, C, lat, lon
 
         target_list = []
         n_vars = self.in_var[1] - self.in_var[0]
         output = torch.where(feature_weights == 0, fill, output)
+        output = self.to_natural_order(output)
         for i in range(self.out_timesteps):
             target_list.append(
                 output[:, n_vars * i : n_vars * (i + 1), :, :].contiguous().cpu()
@@ -607,6 +736,8 @@ class ERA5Dummy(ERA5Distributed):
         Size of the ``DTP`` process group, `pg_size`.
     dtp_rank : int
         Rank in the ``DTP`` process group, `pg_rank`.
+    channel_layout_shards : int
+        Always 1: the dummy dataset emits only the layout of its own rank.
     years : Tuple[str, str] or None
         Time range, `time_range`. If None, the year 2000 is used.
     n_variables, xlat, xlon : int
@@ -655,6 +786,7 @@ class ERA5Dummy(ERA5Distributed):
         self.dtype = dtype
         self.dtp_size = pg_size
         self.dtp_rank = pg_rank
+        self.channel_layout_shards = 1
         self.years = time_range
 
         self.fill_value = fill_value
@@ -798,6 +930,9 @@ class EWBEra5(ERA5Distributed):
         Transformation applied to the input.
     target_transform : Callable, optional
         Transformation applied to the target. Defaults to `transform`.
+    channel_layout_shards : {1, 2}, default: 1
+        Number of channel ranks whose layout :meth:`input_from_list` builds.
+        With 2, the items hold all variables in data order.
 
     Attributes
     ----------
@@ -823,6 +958,7 @@ class EWBEra5(ERA5Distributed):
         time_range: Tuple[str, str] | None = None,
         transform: Callable | None = None,
         target_transform: Callable | None = None,
+        channel_layout_shards: int = 1,
     ) -> None:
         # Setup event list
         self.event_lead_list: list[tuple[Event, int]] = [
@@ -844,6 +980,7 @@ class EWBEra5(ERA5Distributed):
             time_range,
             transform,
             target_transform,
+            channel_layout_shards=channel_layout_shards,
         )
 
     def __len__(self) -> int:

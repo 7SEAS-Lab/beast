@@ -50,6 +50,24 @@ weights and returns `n` predictions, stacked along a new first dimension.
 normal distribution to the predictions of all ranks in the `SP` process group
 and adds the KL divergence between the weight distributions and their prior.
 
+To start from a trained deterministic model, load its checkpoint with
+{func}`~beast.checkpoint.transplant_weights` before the conversion and pass
+`keep_weights=True`: the weights become the means of the distributions.
+{func}`~beast.checkpoint.verify_transplant` then checks the means against the
+loaded weights, on every rank.
+
+```python
+state_dict = transplant_weights(model, checkpoint_file)
+convert_jigsaw_vi(model, groups["JChannel"], groups["JSpatial"], keep_weights=True)
+verify_transplant(model, state_dict)
+```
+
+Each rank loads the checkpoint file of its own `JChannel` shard, so the
+checkpoint must have been written with as many `JChannel` ranks as the model
+has. Otherwise {class}`~beast.checkpoint.TransplantLayoutError` names the keys
+and shapes that differ; merge the channel shards of the checkpoint to the
+layout of the model first.
+
 ## Parallelism
 
 BEAST splits both the work and the memory over four dimensions at once. The

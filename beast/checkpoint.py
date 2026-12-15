@@ -212,26 +212,71 @@ def load_state_dict(
     )  # return optimizer regardless, even if it is None
 
 
+class TransplantLayoutError(ValueError):
+    """The model state of a checkpoint does not match the layout of the model."""
+
+
 def transplant_weights(
     model: torch.nn.Module,
-    checkpoint_file: str, 
-    map_location: str | torch.device = "cpu"
-):
-    if dist.get_rank() == 0:
-        print(f"Transplanting weights from {checkpoint_file}")
+    checkpoint_file: str,
+    map_location: str | torch.device = "cpu",
+) -> dict[str, torch.Tensor]:
+    """Load the model state of a checkpoint into `model`, which keeps its layout.
 
+    The checkpoint is typically deterministic, and `model` is converted to a
+    Bayesian model afterwards, keeping the loaded weights as the means. A
+    ``module.`` key prefix, written for a model wrapped in DDP, is stripped.
+
+    Parameters
+    ----------
+    model : torch.nn.Module
+        Model to load the weights into, not wrapped in DDP.
+    checkpoint_file : str
+        Path to a checkpoint written by :func:`save_checkpoint`, holding the
+        shard of this rank.
+    map_location : str or torch.device, default: "cpu"
+        Where to remap the stored tensors, as in :func:`torch.load`.
+
+    Returns
+    -------
+    dict[str, torch.Tensor]
+        The loaded model state, without the ``module.`` prefix, to check the
+        model against with :func:`verify_transplant`.
+
+    Raises
+    ------
+    TransplantLayoutError
+        If the keys or shapes of the model state differ from those of `model`,
+        which is then left unchanged.
+    """
     checkpoint = load_checkpoint(checkpoint_file, map_location=map_location)
-    model_state_dict = checkpoint["model_state_dict"]
-
-    try:
-        state_dict = {}
-        for key in model_state_dict.keys():
-            state_dict[key[7:]] = model_state_dict[key]
-
-        model.load_state_dict(state_dict)
-    except Exception as err:
-        if dist.get_rank() == 0:
-            print(err)
-            print("Model cannot be loaded from checkpoint. Reinitializing model.")
-
-    return model
+    state_dict = {
+        key.removeprefix("module."): tensor
+        for key, tensor in checkpoint["model_state_dict"].items()
+    }
+    target = model.state_dict()
+    missing = sorted(target.keys() - state_dict.keys())
+    unexpected = sorted(state_dict.keys() - target.keys())
+    shapes = [
+        f"{key} {tuple(state_dict[key].shape)} != {tuple(target[key].shape)}"
+        for key in sorted(target.keys() & state_dict.keys())
+        if state_dict[key].shape != target[key].shape
+    ]
+    problems = [
+        f"{len(keys)} {kind}, e.g. {keys[:3]}"
+        for kind, keys in [
+            ("missing keys", missing),
+            ("unexpected keys", unexpected),
+            ("differing shapes (checkpoint != model)", shapes),
+        ]
+        if keys
+    ]
+    if problems:
+        raise TransplantLayoutError(
+            f"{checkpoint_file} does not match the layout of the model: "
+            f"{'; '.join(problems)}. It was probably written with a different "
+            "number of JChannel ranks: merge its channel shards to the layout "
+            "of the model, or check the model configuration."
+        )
+    model.load_state_dict(state_dict, strict=True)
+    return state_dict

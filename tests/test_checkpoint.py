@@ -1,4 +1,6 @@
 import pathlib
+from collections.abc import Callable
+from typing import Any
 
 import pytest
 import torch
@@ -6,13 +8,15 @@ import torch.distributed as dist
 from small_models import SMALL_BEAST_OVERRIDES, small_beast_config
 
 from beast.checkpoint import (
+    TransplantLayoutError,
     is_checkpoint_writer,
     load_checkpoint,
     load_state_dict,
     save_checkpoint,
+    transplant_weights,
 )
 from beast.comm import create_process_mesh_dict, get_process_group, wrap_ddp
-from beast.model import convert_jigsaw_vi, get_model
+from beast.model import Beast, convert_jigsaw_vi, get_model
 from beast.utils import set_all_seeds
 
 
@@ -168,3 +172,56 @@ class TestCheckpoint:
             else:
                 output_loaded = model_loaded(input_beastling)
         assert torch.allclose(output_loaded, output_native)
+
+
+def _small_beast(seed: int, device: torch.device, **overrides: Any) -> Beast:
+    set_all_seeds(seed)
+    return Beast(**small_beast_config(**overrides), dropout=1e-1, device=device)
+
+
+@pytest.mark.parametrize("ddp_prefix", [False, True])
+def test_transplant_weights_loads_every_tensor(
+    tmp_path: pathlib.Path, device: torch.device, ddp_prefix: bool
+) -> None:
+    source = _small_beast(0, device)
+    prefix = "module." if ddp_prefix else ""
+    state = {f"{prefix}{k}": v for k, v in source.state_dict().items()}
+    torch.save({"model_state_dict": state}, tmp_path / "cp.pt")
+
+    model = _small_beast(1, device)
+    transplant_weights(model, str(tmp_path / "cp.pt"))
+
+    loaded = model.state_dict()
+    assert loaded.keys() == source.state_dict().keys()
+    for key, tensor in source.state_dict().items():
+        assert torch.equal(loaded[key], tensor), key
+
+
+def _rename_first_key(state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    first = next(iter(state))
+    return {f"renamed.{k}" if k == first else k: v for k, v in state.items()}
+
+
+@pytest.mark.parametrize(
+    ("overrides", "edit"),
+    [
+        pytest.param({"embed_dim": 32}, dict, id="other-config"),
+        pytest.param({}, _rename_first_key, id="renamed-key"),
+    ],
+)
+def test_transplant_weights_rejects_other_layout(
+    tmp_path: pathlib.Path,
+    device: torch.device,
+    overrides: dict[str, Any],
+    edit: Callable[[dict[str, torch.Tensor]], dict[str, torch.Tensor]],
+) -> None:
+    source = _small_beast(0, device, **overrides)
+    torch.save({"model_state_dict": edit(source.state_dict())}, tmp_path / "cp.pt")
+    model = _small_beast(1, device)
+    before = {k: v.clone() for k, v in model.state_dict().items()}
+
+    with pytest.raises(TransplantLayoutError, match="merge its channel shards"):
+        transplant_weights(model, str(tmp_path / "cp.pt"))
+
+    for key, tensor in model.state_dict().items():
+        assert torch.equal(tensor, before[key]), key

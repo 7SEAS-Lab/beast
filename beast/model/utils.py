@@ -1,5 +1,6 @@
 """Utility functions for beast models."""
 
+import math
 import types
 from typing import cast
 
@@ -95,6 +96,7 @@ def convert_jigsaw_vi(
     kaiming_initialization: bool = True,
     prior_initialization: bool = False,
     return_log_probs: bool = True,
+    keep_weights: bool = False,
 ) -> None:
     """Make a module with jigsaw layers Bayesian, in place.
 
@@ -102,9 +104,9 @@ def convert_jigsaw_vi(
     Normalization layers keep deterministic weights. The variational parameters
     are replicated over `spatial_pg`: they are broadcast from its first rank and
     their gradients are synchronized.
-    The fan-in of the channel-sharded layers (`AVIDistributedLinear` and
-    `AVIConvTranspose2d`) is scaled by the size of `channel_pg`, so that
-    they are initialized like the full layer.
+    The channel-sharded layers (`DistributedLinear` and
+    `DistributedConvTranspose2d`) take their fan-in from their global weight
+    shape, so that they are initialized like the full layer.
 
     The remaining options are passed to :func:`torch_blue.vi.convert_to_vimodule`.
 
@@ -134,6 +136,9 @@ def convert_jigsaw_vi(
         Whether to initialize the variational parameters from the prior.
     return_log_probs : bool, default: True
         Whether the converted module returns log probabilities.
+    keep_weights : bool, default: False
+        Whether to keep the current weights as the means of the variational
+        distributions, e.g. after :func:`~beast.checkpoint.transplant_weights`.
     """
     vi.utils.convert.ban_convert(DistributedLayerNorm)
     vi.utils.convert.ban_convert(NiceNorm)
@@ -150,19 +155,6 @@ def convert_jigsaw_vi(
         for m in module.modules()
     }
 
-    vi.convert_to_vimodule(
-        module,
-        variational_distribution=variational_distribution,
-        prior=prior,
-        rescale_prior=rescale_prior,
-        kaiming_initialization=kaiming_initialization,
-        prior_initialization=prior_initialization,
-        return_log_probs=return_log_probs,
-        keep_weights=False,
-    )
-
-    num_jchannel = dist.get_world_size(channel_pg)
-
     def new_cf_channel(
         self: torch.nn.Module, variable_shapes: dict[str, torch.Size] | None = None
     ) -> int:
@@ -173,26 +165,34 @@ def convert_jigsaw_vi(
         self : torch.nn.Module
             The layer the method is bound to.
         variable_shapes : dict[str, torch.Size], optional
-            Shapes of the variational parameters, passed to the original method.
+            Shapes of the variational parameters, unused: the fan-in follows
+            from the global weight shape of the layer.
 
         Returns
         -------
         int
-            The fan-in of the local shard times the size of `channel_pg`.
+            The fan-in of the unsharded layer.
         """
-        previous: int = self._old_calculate_fan_in(variable_shapes=variable_shapes)  # type: ignore
-        return previous * num_jchannel
+        return math.prod(cast(tuple[int, ...], self.global_weight_shape)[1:])
 
-    fan_in_rescale_list = ["AVIDistributedLinear", "AVIDistributedConvTranspose2d"]
+    fan_in_rescale_list = ["DistributedLinear", "DistributedConvTranspose2d"]
 
-    for mname, m in module.named_modules():
-        class_name = m.__class__.__name__
+    for m in module.modules():
+        if m.__class__.__name__ in fan_in_rescale_list:
+            m._calculate_fan_in = types.MethodType(new_cf_channel, m)  # type: ignore[assignment]
 
-        if class_name in fan_in_rescale_list:
-            m._old_calculate_fan_in = m._calculate_fan_in
-            m._calculate_fan_in = types.MethodType(new_cf_channel, m)
-            m.reset_variational_parameters()
+    vi.convert_to_vimodule(
+        module,
+        variational_distribution=variational_distribution,
+        prior=prior,
+        rescale_prior=rescale_prior,
+        kaiming_initialization=kaiming_initialization,
+        prior_initialization=prior_initialization,
+        return_log_probs=return_log_probs,
+        keep_weights=keep_weights,
+    )
 
+    for m in module.modules():
         if isinstance(m, vi.VIModule) and m.random_variables is not None:
             for var in m.random_variables:
                 if m.variational_distribution[var] is None:

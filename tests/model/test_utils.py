@@ -4,12 +4,16 @@ import mpi4py.MPI as MPI
 import pytest
 import torch
 import torch.distributed as dist
+import torch_blue.vi as vi
+import torch_blue.vi.distributions as vidist
 from _pytest.mark.structures import ParameterSet
+from conftest import transplanted_parameters
+from jigsaw.modules import DistributedConvTranspose2d, DistributedLinear
 from small_models import small_beast_config
 
 from beast.comm import create_process_mesh_dict
 from beast.model.beast_model import Beast
-from beast.model.utils import count_model_parameters
+from beast.model.utils import convert_jigsaw_vi, count_model_parameters
 
 WORLD_SIZE = MPI.COMM_WORLD.Get_size()
 
@@ -98,3 +102,76 @@ def test_count_model_parameters_before_conversion(
     )
 
     assert sharded_count == reference_count
+
+
+@pytest.mark.parametrize("mesh_dims", MESH_DIMS)
+@pytest.mark.parametrize("nice_norm", NICE_NORM)
+@pytest.mark.parametrize("keep_weights", [False, True])
+def test_convert_jigsaw_vi_keep_weights(
+    device: torch.device, mesh_dims: list[int], nice_norm: bool, keep_weights: bool
+) -> None:
+    """With `keep_weights`, every weight becomes the mean of its distribution."""
+    model, process_mesh_dict = _build_sharded_model(
+        small_beast_config(nice_norm=nice_norm), device, mesh_dims
+    )
+    before = {
+        name: parameter.detach().clone()
+        for name, parameter in model.named_parameters(remove_duplicate=False)
+    }
+
+    convert_jigsaw_vi(
+        model,
+        process_mesh_dict["JChannel"],
+        process_mesh_dict["JSpatial"],
+        keep_weights=keep_weights,
+    )
+
+    after = transplanted_parameters(model)
+    assert after.keys() == before.keys()
+    converted = [
+        name.removesuffix("._weight_mean") + ".weight"
+        for name, _ in model.named_parameters(remove_duplicate=False)
+        if name.endswith("._weight_mean")
+    ]
+    assert converted
+    if keep_weights:
+        for name, parameter in after.items():
+            assert torch.equal(parameter, before[name]), name
+    else:
+        for name in converted:
+            assert not torch.equal(after[name], before[name]), name
+
+
+@pytest.mark.parametrize("mesh_dims", MESH_DIMS[1:])
+@pytest.mark.parametrize("keep_weights", [False, True])
+def test_convert_jigsaw_vi_initializes_like_unsharded_layer(
+    device: torch.device, mesh_dims: list[int], keep_weights: bool
+) -> None:
+    """Sharded layers get the fan-in, and so the spreads, of the unsharded layer."""
+    config = small_beast_config()
+    sharded, process_mesh_dict = _build_sharded_model(config, device, mesh_dims)
+    reference = Beast(**config, dropout=1e-1, device=device)
+    distribution = vidist.Normal(std=0.15)
+
+    convert_jigsaw_vi(
+        sharded,
+        process_mesh_dict["JChannel"],
+        process_mesh_dict["JSpatial"],
+        variational_distribution=distribution,
+        keep_weights=keep_weights,
+    )
+    vi.convert_to_vimodule(reference, variational_distribution=distribution)
+
+    reference_modules = dict(reference.named_modules())
+    checked = 0
+    for name, module in sharded.named_modules():
+        if not isinstance(module, (DistributedLinear, DistributedConvTranspose2d)):
+            continue
+        expected = reference_modules[name]
+        assert module._calculate_fan_in() == expected._calculate_fan_in(), name
+        for spread, log_std in module.named_parameters(recurse=False):
+            if spread.endswith("_log_std"):
+                expected_log_std = getattr(expected, spread).unique()
+                assert torch.equal(log_std.unique(), expected_log_std), name
+        checked += 1
+    assert checked

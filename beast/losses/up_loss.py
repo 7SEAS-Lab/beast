@@ -4,6 +4,7 @@ With UP, the ensemble samples of a Bayesian model are spread over the ``SP``
 process group.
 """
 
+import math
 from typing import Any, Optional, cast
 
 import torch
@@ -20,8 +21,8 @@ class UPAllGaussLoss(vi.AnalyticalKullbackLeiblerLoss):
     """KL loss with Gaussian predictive, variational and prior distributions.
 
     The predictive mean and standard deviation are estimated from the samples of
-    all ranks in `up_group`, and the prior matching term is computed while
-    those statistics are being communicated.
+    all ranks in `up_group`. The prior matching term is computed per parameter
+    tensor by :class:`PriorMatching`.
 
     Parameters
     ----------
@@ -137,6 +138,43 @@ class UPAllGaussLoss(vi.AnalyticalKullbackLeiblerLoss):
 
         return cast(Tensor, data_fit)
 
+    def _get_prior_matching_inputs(
+        self,
+    ) -> tuple[tuple[tuple[float, float], ...], list[Tensor], list[Tensor]]:
+        """Collect the inputs of :class:`PriorMatching`, without copies.
+
+        Walks the model like ``_get_flat_params`` of the base class, but returns
+        the prior parameters as floats and the variational parameters
+        themselves instead of flattened, concatenated copies.
+
+        Returns
+        -------
+        priors : tuple of tuple of float
+            Prior mean and log standard deviation of each parameter tensor.
+        means : list of Tensor
+            Variational means, in the order of `priors`.
+        log_stds : list of Tensor
+            Variational log standard deviations, in the order of `priors`.
+        """
+        priors, means, log_stds = [], [], []
+        for module in self.model.modules():
+            if getattr(module, "random_variables", None) is None:
+                continue
+
+            for var, prior in zip(module.random_variables, module.prior.values()):
+                if prior is None:
+                    continue
+
+                prior_mean, prior_log_std = (
+                    float(p) if p is not None else 0.0
+                    for p in (getattr(prior, name) for name in prior.distribution_parameters)
+                )
+                mean, log_std = module.get_variational_parameters(var)
+                priors.append((prior_mean, prior_log_std))
+                means.append(mean)
+                log_stds.append(log_std)
+        return tuple(priors), means, log_stds
+
     def split_forward(
         self,
         model_output: Tensor,
@@ -145,8 +183,8 @@ class UPAllGaussLoss(vi.AnalyticalKullbackLeiblerLoss):
     ) -> tuple[Tensor, Tensor]:
         """Compute the data fitting and prior matching terms separately.
 
-        The prior matching term is computed while the sample statistics are
-        being communicated.
+        The prior matching term is computed per parameter tensor by
+        :class:`PriorMatching`, without flattened copies of the parameters.
 
         Parameters
         ----------
@@ -171,12 +209,17 @@ class UPAllGaussLoss(vi.AnalyticalKullbackLeiblerLoss):
             weighted_output = model_output
             weighted_target = target
 
-        mean, std, prior_matching, _, _ = self.aggregate_statistics(
+        mean, std, _, _, _ = self.aggregate_statistics(
             weighted_output,
             self.up_group,
-            *self._get_flat_params(),
+            None,
+            None,
+            None,
+            None,
             self.feature_weights,
         )
+        priors, means, log_stds = self._get_prior_matching_inputs()
+        prior_matching = PriorMatching.apply(priors, *means, *log_stds)
 
         data_fit = self.data_fitting(mean, std, weighted_target, dataset_size)
 
@@ -228,12 +271,12 @@ class MeanStdPriorMatchingAggregation(torch.autograd.Function):
     def forward(
         samples: Tensor,
         up_process_group: dist.ProcessGroup,
-        prior_means: Tensor,
-        prior_log_stds: Tensor,
-        variational_means: Tensor,
-        variational_log_stds: Tensor,
+        prior_means: Optional[Tensor] = None,
+        prior_log_stds: Optional[Tensor] = None,
+        variational_means: Optional[Tensor] = None,
+        variational_log_stds: Optional[Tensor] = None,
         feature_weights: Optional[Tensor] = None,
-    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+    ) -> tuple[Tensor, Tensor, Optional[Tensor], Optional[Tensor], Optional[Tensor]]:
         """Compute the sample mean and standard deviation and the prior matching loss.
 
         Parameters
@@ -243,14 +286,16 @@ class MeanStdPriorMatchingAggregation(torch.autograd.Function):
         up_process_group : dist.ProcessGroup
             Process group the samples are spread over, usually the ``SP``
             process group.
-        prior_means : Tensor
-            Means of the prior distributions.
-        prior_log_stds : Tensor
-            Log standard deviations of the prior distributions.
-        variational_means : Tensor
-            Means of the variational distributions.
-        variational_log_stds : Tensor
-            Log standard deviations of the variational distributions.
+        prior_means : Tensor, optional
+            Means of the prior distributions, flattened.
+        prior_log_stds : Tensor, optional
+            Log standard deviations of the prior distributions, flattened.
+        variational_means : Tensor, optional
+            Means of the variational distributions, flattened. If None, the
+            prior matching term is skipped; :class:`UPAllGaussLoss` computes it
+            with :class:`PriorMatching` instead, without flattened copies.
+        variational_log_stds : Tensor, optional
+            Log standard deviations of the variational distributions, flattened.
         feature_weights : Tensor, optional
             Weights applied to the samples before aggregation.
 
@@ -261,11 +306,11 @@ class MeanStdPriorMatchingAggregation(torch.autograd.Function):
         std : Tensor
             Standard deviation over the samples of all ranks in
             `up_process_group`.
-        prior_matching : Tensor
-            The prior matching loss.
-        variance_ratio : Tensor
+        prior_matching : Tensor or None
+            The prior matching loss, None if it is skipped.
+        variance_ratio : Tensor or None
             Ratio of variational to prior variance, kept for the backward pass.
-        mse_part_half : Tensor
+        mse_part_half : Tensor or None
             Deviation of the variational from the prior means, scaled by the
             prior variance. Kept for the backward pass.
 
@@ -299,9 +344,12 @@ class MeanStdPriorMatchingAggregation(torch.autograd.Function):
             async_op=True,
         )
 
-        prior_matching, variance_ratio, mse_part_half = gaussian_prior_matching(
-            prior_means, prior_log_stds, variational_means, variational_log_stds
-        )
+        if variational_means is not None:
+            prior_matching, variance_ratio, mse_part_half = gaussian_prior_matching(
+                prior_means, prior_log_stds, variational_means, variational_log_stds
+            )
+        else:
+            prior_matching = variance_ratio = mse_part_half = None
 
         handle.wait()
         var = m2 / (total_samples - 1)
@@ -351,7 +399,8 @@ class MeanStdPriorMatchingAggregation(torch.autograd.Function):
         ) = inputs
         mean, std, prior_matching, variance_ratio, mse_part_half = outputs
 
-        ctx.mark_non_differentiable(variance_ratio, mse_part_half)
+        if variance_ratio is not None:
+            ctx.mark_non_differentiable(variance_ratio, mse_part_half)
         ctx.up_process_group = up_process_group
         ctx.save_for_backward(samples, mean, std, variance_ratio, mse_part_half)
 
@@ -421,9 +470,12 @@ class MeanStdPriorMatchingAggregation(torch.autograd.Function):
             samples - mean
         ) / std
 
-        grad_pm = grad_pm.expand_as(variance_ratio)
-        grad_var_means = grad_pm * mse_part_half
-        grad_var_log_stds = grad_pm * (variance_ratio - 1)
+        if variance_ratio is None:
+            grad_var_means = grad_var_log_stds = None
+        else:
+            grad_pm = grad_pm.expand_as(variance_ratio)
+            grad_var_means = grad_pm * mse_part_half
+            grad_var_log_stds = grad_pm * (variance_ratio - 1)
 
         return (
             grad_samples * up_process_group.size(),
@@ -481,3 +533,149 @@ def gaussian_prior_matching(
     prior_matching = raw_kl.sum()
 
     return prior_matching, variance_ratio, mse_part_half
+
+
+class PriorMatching(torch.autograd.Function):
+    """Prior matching term of Gaussian variational and prior distributions.
+
+    Computes the same KL divergence as :func:`gaussian_prior_matching`, one
+    parameter tensor at a time instead of over flattened copies of all
+    parameters. The backward pass recomputes the elementwise gradient from the
+    parameters, so only references to them are kept in between. The extra
+    memory is a few times the largest parameter tensor instead of several times
+    all parameters.
+    """
+
+    @staticmethod
+    def forward(
+        ctx: Any, priors: tuple[tuple[float, float], ...], *params: Tensor
+    ) -> Tensor:
+        """Compute the KL divergence of the variational from the prior Gaussians.
+
+        Parameters
+        ----------
+        ctx : Any
+            Autograd context.
+        priors : tuple of tuple of float
+            Prior mean and log standard deviation of each parameter tensor.
+        *params : Tensor
+            The variational means of all parameter tensors, followed by their
+            variational log standard deviations, both in the order of `priors`.
+
+        Returns
+        -------
+        Tensor
+            The KL divergence, summed over all parameters.
+        """
+        n_tensors = len(priors)
+        ctx.priors = priors
+        ctx.save_for_backward(*params)
+
+        prior_matching = params[0].new_zeros(()) if params else torch.zeros(())
+        for (prior_mean, prior_log_std), mean, log_std in zip(
+            priors, params[:n_tensors], params[n_tensors:]
+        ):
+            prior_matching = prior_matching + _gaussian_kl_sum(
+                mean.reshape(-1), log_std.reshape(-1), prior_mean, prior_log_std
+            )
+        return prior_matching
+
+    @staticmethod
+    def backward(ctx: Any, grad_pm: Tensor) -> tuple[Optional[Tensor], ...]:
+        """Compute the gradients with respect to the variational parameters.
+
+        Parameters
+        ----------
+        ctx : Any
+            Autograd context.
+        grad_pm : Tensor
+            Gradient with respect to the prior matching loss.
+
+        Returns
+        -------
+        tuple of Tensor or None
+            None for `priors`, then the gradients with respect to the
+            variational means and log standard deviations.
+        """
+        params = ctx.saved_tensors
+        n_tensors = len(ctx.priors)
+        grad_means, grad_log_stds = [], []
+        for (prior_mean, prior_log_std), mean, log_std in zip(
+            ctx.priors, params[:n_tensors], params[n_tensors:]
+        ):
+            grad_mean, grad_log_std = _gaussian_kl_grads(
+                mean.reshape(-1), log_std.reshape(-1), prior_mean, prior_log_std, grad_pm
+            )
+            grad_means.append(grad_mean.view_as(mean))
+            grad_log_stds.append(grad_log_std.view_as(log_std))
+        return (None, *grad_means, *grad_log_stds)
+
+
+@torch.compile(dynamic=True)
+def _gaussian_kl_sum(
+    mean: Tensor, log_std: Tensor, prior_mean: float, prior_log_std: float
+) -> Tensor:
+    """Sum the KL divergence of one parameter tensor, as :func:`gaussian_prior_matching`.
+
+    Parameters
+    ----------
+    mean : Tensor
+        Variational means, flattened.
+    log_std : Tensor
+        Variational log standard deviations, flattened.
+    prior_mean : float
+        Prior mean.
+    prior_log_std : float
+        Prior log standard deviation.
+
+    Returns
+    -------
+    Tensor
+        The KL divergence, summed over the tensor.
+    """
+    prior_variance = math.exp(2 * prior_log_std)
+    variance_ratio = torch.exp(2 * log_std) / prior_variance
+    variance_ratio = torch.clamp(variance_ratio, min=1e-6, max=1e6)
+
+    mse_part_half = (mean - prior_mean) / prior_variance
+    mse_part = (mean - prior_mean) * mse_part_half
+
+    return ((mse_part + variance_ratio - variance_ratio.log() - 1) / 2).sum()
+
+
+@torch.compile(dynamic=True)
+def _gaussian_kl_grads(
+    mean: Tensor,
+    log_std: Tensor,
+    prior_mean: float,
+    prior_log_std: float,
+    grad_pm: Tensor,
+) -> tuple[Tensor, Tensor]:
+    """Gradient of :func:`_gaussian_kl_sum`, as in :class:`MeanStdPriorMatchingAggregation`.
+
+    Parameters
+    ----------
+    mean : Tensor
+        Variational means, flattened.
+    log_std : Tensor
+        Variational log standard deviations, flattened.
+    prior_mean : float
+        Prior mean.
+    prior_log_std : float
+        Prior log standard deviation.
+    grad_pm : Tensor
+        Gradient with respect to the prior matching loss.
+
+    Returns
+    -------
+    grad_mean : Tensor
+        Gradient with respect to `mean`.
+    grad_log_std : Tensor
+        Gradient with respect to `log_std`, from the clamped variance ratio.
+    """
+    prior_variance = math.exp(2 * prior_log_std)
+    variance_ratio = torch.exp(2 * log_std) / prior_variance
+    variance_ratio = torch.clamp(variance_ratio, min=1e-6, max=1e6)
+
+    mse_part_half = (mean - prior_mean) / prior_variance
+    return grad_pm * mse_part_half, grad_pm * (variance_ratio - 1)

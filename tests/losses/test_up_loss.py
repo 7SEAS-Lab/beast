@@ -9,7 +9,11 @@ import torch.distributed as dist
 import torch_blue.vi as vi
 from torch import Tensor, nn
 
-from beast.losses.up_loss import MeanStdPriorMatchingAggregation, UPAllGaussLoss
+from beast.losses.up_loss import (
+    MeanStdPriorMatchingAggregation,
+    PriorMatching,
+    UPAllGaussLoss,
+)
 from beast.utils import set_all_seeds
 
 
@@ -441,4 +445,50 @@ def test_aggregation_rejects_single_sample(device: torch.device) -> None:
     with pytest.raises(ValueError, match="at least 2 samples"):
         MeanStdPriorMatchingAggregation.apply(
             samples, SingleRankGroup(), zeros, zeros, zeros, zeros, None
+        )
+
+
+@pytest.mark.parametrize("prior_mean, prior_std", [(0.0, 1.0), (0.3, 2.0)])
+def test_prior_matching_matches_flat_params(
+    device: torch.device, prior_mean: float, prior_std: float
+) -> None:
+    """PriorMatching gives the value and gradients of the flattened-parameter path.
+
+    The reference is the path the loss used before: ``_get_flat_params`` into
+    :class:`MeanStdPriorMatchingAggregation`. The model has several parameter
+    tensors of different shapes, and the log standard deviations are perturbed
+    so that they differ between elements.
+    """
+    set_all_seeds(0)
+    model = nn.Sequential(nn.Linear(4, 3), nn.Linear(3, 2)).to(device)
+    vi.convert_to_vimodule(
+        model,
+        variational_distribution=vi.distributions.Normal(std=0.5),
+        prior=vi.distributions.Normal(mean=prior_mean, std=prior_std),
+    )
+    with torch.no_grad():
+        for name, parameter in model.named_parameters():
+            if name.endswith("log_std"):
+                parameter.add_(0.3 * torch.randn_like(parameter))
+    loss = UPAllGaussLoss(model=cast(vi.VIModule, model), dataset_size=10)
+
+    priors, means, log_stds = loss._get_prior_matching_inputs()
+    assert len(priors) == 4  # weight and bias of both layers
+    prior_matching = PriorMatching.apply(priors, *means, *log_stds)
+    prior_matching.backward()
+    grads = {n: cast(Tensor, p.grad).clone() for n, p in model.named_parameters()}
+    model.zero_grad()
+
+    samples = torch.randn(2, 3, device=device)
+    _, _, ref_prior_matching, _, _ = MeanStdPriorMatchingAggregation.apply(
+        samples, dist.group.WORLD, *loss._get_flat_params(), None
+    )
+    ref_prior_matching.backward()
+
+    assert torch.allclose(prior_matching, ref_prior_matching), (
+        f"Prior matching mismatch: {prior_matching} vs {ref_prior_matching}"
+    )
+    for name, parameter in model.named_parameters():
+        assert torch.allclose(grads[name], cast(Tensor, parameter.grad)), (
+            f"Gradient mismatch for {name}: {grads[name]} vs {parameter.grad}"
         )

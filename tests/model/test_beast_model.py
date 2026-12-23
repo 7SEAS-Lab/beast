@@ -323,9 +323,7 @@ class TestResidualOutput:
         # The change is on the bf16 grid up to the fp32 rounding of the sum
         # (~1e-7), far below the bf16 spacing (~1e-3); the full state is not.
         change = y - x[:, n_vars : 2 * n_vars]
-        torch.testing.assert_close(
-            change, change.bfloat16().float(), rtol=0, atol=1e-6
-        )
+        torch.testing.assert_close(change, change.bfloat16().float(), rtol=0, atol=1e-6)
         assert not torch.equal(y, y.bfloat16().float())
 
     @pytest.mark.parametrize(
@@ -345,3 +343,53 @@ class TestResidualOutput:
                 n_in_timesteps=n_in,
                 n_out_timesteps=n_out,
             )
+
+
+class TestUpsampleSmooth:
+    """``upsample_mode="conv_transpose_smooth"`` adds a zero-initialised 3x3 conv."""
+
+    def test_starts_as_conv_transpose(self, device: torch.device) -> None:
+        config = small_beast_config()
+        plain = Beast(**config, device=device).eval()
+        smooth = Beast(
+            **config, device=device, upsample_mode="conv_transpose_smooth"
+        ).eval()
+        # Copy by name: `params["low_lr"]` aliases the layers under shifted
+        # indices, so a state dict would not line up.
+        targets = dict(smooth.named_parameters())
+        with torch.no_grad():
+            for name, p in plain.named_parameters():
+                targets[name].copy_(p)
+        assert not any(p.any() for p in smooth.upsample_smooth.parameters())
+
+        x = torch.rand(
+            2, config["in_channels"], config["height"], config["width"], device=device
+        )
+        with torch.no_grad():
+            torch.testing.assert_close(smooth(x), plain(x), rtol=0, atol=0)
+
+    def test_smoothing_conv_gets_gradients(self, device: torch.device) -> None:
+        config = small_beast_config()
+        model = Beast(**config, device=device, upsample_mode="conv_transpose_smooth")
+        x = torch.rand(
+            1, config["in_channels"], config["height"], config["width"], device=device
+        )
+        model(x).square().mean().backward()
+        assert model.upsample_smooth.weight.grad.abs().sum() > 0
+        assert any(m is model.upsample_smooth for m in model.params["low_lr"])
+
+    def test_parameter_count(self, device: torch.device) -> None:
+        config = small_beast_config()
+        n_plain = sum(p.numel() for p in Beast(**config, device=device).parameters())
+        n_smooth = sum(
+            p.numel()
+            for p in Beast(
+                **config, device=device, upsample_mode="conv_transpose_smooth"
+            ).parameters()
+        )
+        embed = config["embed_dim"]
+        assert n_smooth - n_plain == 9 * embed * embed + embed
+
+    def test_rejects_unknown_mode(self, device: torch.device) -> None:
+        with pytest.raises(ValueError, match="upsample_mode"):
+            Beast(**small_beast_config(), device=device, upsample_mode="nearest")

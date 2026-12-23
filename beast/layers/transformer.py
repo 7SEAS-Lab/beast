@@ -3,6 +3,7 @@
 import itertools
 import os
 import warnings
+from collections.abc import Sequence
 
 import torch
 import torch.distributed as dist
@@ -16,6 +17,7 @@ from jigsaw.modules.attention import (  # type: ignore[import-not-found]
 )
 
 from beast.layers import mlp, nice_norm
+from beast.layers.position_bias import RelativePositionBias
 
 _TE_DPA_REQUESTED = os.getenv("BEAST_USE_TE_DPA", "False") in ["True", "1"]
 if _TE_DPA_REQUESTED and not JIGSAW_TE_AVAILABLE:
@@ -32,6 +34,50 @@ USE_TE_DPA = _TE_DPA_REQUESTED and JIGSAW_TE_AVAILABLE
 Set with the environment variable ``BEAST_USE_TE_DPA`` (``1`` or ``True``); off
 by default. Stays off, with a warning, if Transformer Engine is not installed.
 """
+
+
+def _make_position_bias(
+    window_size: Sequence[int] | None,
+    heads: int,
+    device: torch.device | None,
+    head_slice: tuple[int, int] | None = None,
+) -> RelativePositionBias:
+    """Build the relative position bias of a transformer block.
+
+    Raises
+    ------
+    ValueError
+        If `window_size` is not given, or if the attention runs on Transformer
+        Engine, whose kernels take no attention bias.
+    """
+    if window_size is None:
+        raise ValueError("relative_position_bias needs the window_size.")
+    return RelativePositionBias(window_size, heads, head_slice, device)
+
+
+_warned_te_bias = False
+
+
+def _attn_backend(relative_position_bias: bool) -> str:
+    """Return the attention backend of a block.
+
+    Transformer Engine if `USE_TE_DPA` is set, except for a block with a
+    relative position bias: the TE kernels take no attention bias, so that
+    block runs on torch SDPA, with a warning on the first such block.
+    """
+    global _warned_te_bias
+    if not USE_TE_DPA:
+        return "sdpa"
+    if not relative_position_bias:
+        return "te"
+    if not _warned_te_bias and os.getenv("RANK", "0") == "0":
+        warnings.warn(
+            "relative_position_bias: the Transformer Engine attention takes no "
+            "bias, so these blocks use torch SDPA although BEAST_USE_TE_DPA is set.",
+            UserWarning,
+        )
+    _warned_te_bias = True
+    return "sdpa"
 
 
 def _shard_qk_norm(
@@ -88,12 +134,23 @@ class TransformerBlock(torch.nn.Module):
         Whether to normalize queries and keys in the attention.
     mlp_ratio : float, default: 1.0
         Hidden dimension of the MLP as a multiple of `out_dim`.
+    window_size : Sequence[int], optional
+        Size ``(lat, lon)`` in tokens of the windows the block attends within.
+        Needed for `relative_position_bias`.
+    relative_position_bias : bool, default: False
+        Add a learned bias to the attention logits that depends on the offset
+        between query and key token within the window, see
+        :class:`~beast.layers.position_bias.RelativePositionBias`. The
+        attention then runs on torch SDPA, even if `USE_TE_DPA` is set.
 
     Attributes
     ----------
     attention_block : jigsaw.modules.Attention
         Attention, including the query, key, value and output projections. Uses
-        Transformer Engine if `USE_TE_DPA` is set, otherwise torch SDPA.
+        Transformer Engine if `USE_TE_DPA` is set and the block has no
+        relative position bias, otherwise torch SDPA.
+    position_bias : beast.layers.position_bias.RelativePositionBias or None
+        Relative position bias over all heads, if `relative_position_bias`.
     layer_norm1 : torch.nn.LayerNorm
         Layer norm applied to the input of `attention_block`.
     layer_norm2 : torch.nn.LayerNorm
@@ -112,6 +169,8 @@ class TransformerBlock(torch.nn.Module):
         device: torch.device | None = None,
         qk_norm: bool = False,
         mlp_ratio: float = 1.0,
+        window_size: Sequence[int] | None = None,
+        relative_position_bias: bool = False,
     ) -> None:
         super().__init__()
         self.in_dim = in_dim
@@ -130,7 +189,12 @@ class TransformerBlock(torch.nn.Module):
             self.device,  # type: ignore[arg-type]
             dropout_p=dropout,
             qk_norm=qk_norm,
-            attn_backend="te" if USE_TE_DPA else "sdpa",
+            attn_backend=_attn_backend(relative_position_bias),
+        )
+        self.position_bias = (
+            _make_position_bias(window_size, heads, device)
+            if relative_position_bias
+            else None
         )
 
         self.layer_norm1 = torch.nn.LayerNorm(self.out_dim, device=device)
@@ -156,7 +220,8 @@ class TransformerBlock(torch.nn.Module):
         torch.Tensor
             Output tensor.
         """
-        x = self.attention_block(self.layer_norm1(x)) + x
+        bias = self.position_bias() if self.position_bias is not None else None
+        x = self.attention_block(self.layer_norm1(x), attn_mask=bias) + x
         x = self.mlp(self.layer_norm2(x)) + x
 
         return x
@@ -185,12 +250,23 @@ class NiceTransformer(torch.nn.Module):
         Whether to normalize queries and keys in the attention.
     mlp_ratio : float, default: 1.0
         Hidden dimension of the MLP as a multiple of `out_dim`.
+    window_size : Sequence[int], optional
+        Size ``(lat, lon)`` in tokens of the windows the block attends within.
+        Needed for `relative_position_bias`.
+    relative_position_bias : bool, default: False
+        Add a learned bias to the attention logits that depends on the offset
+        between query and key token within the window, see
+        :class:`~beast.layers.position_bias.RelativePositionBias`. The
+        attention then runs on torch SDPA, even if `USE_TE_DPA` is set.
 
     Attributes
     ----------
     attention_block : jigsaw.modules.Attention
         Attention, including the query, key, value and output projections. Uses
-        Transformer Engine if `USE_TE_DPA` is set, otherwise torch SDPA.
+        Transformer Engine if `USE_TE_DPA` is set and the block has no
+        relative position bias, otherwise torch SDPA.
+    position_bias : beast.layers.position_bias.RelativePositionBias or None
+        Relative position bias over all heads, if `relative_position_bias`.
     layer_norm1 : beast.layers.nice_norm.NiceNorm
         NICE normalization applied to the input of `attention_block`.
     layer_norm2 : beast.layers.nice_norm.NiceNorm
@@ -210,6 +286,8 @@ class NiceTransformer(torch.nn.Module):
         device: torch.device | None = None,
         qk_norm: bool = False,
         mlp_ratio: float = 1.0,
+        window_size: Sequence[int] | None = None,
+        relative_position_bias: bool = False,
     ) -> None:
         super().__init__()
         self.in_dim = in_dim
@@ -229,7 +307,12 @@ class NiceTransformer(torch.nn.Module):
             self.device,  # type: ignore[arg-type]
             dropout_p=dropout,
             qk_norm=self.qk_norm,
-            attn_backend="te" if USE_TE_DPA else "sdpa",
+            attn_backend=_attn_backend(relative_position_bias),
+        )
+        self.position_bias = (
+            _make_position_bias(window_size, heads, device)
+            if relative_position_bias
+            else None
         )
 
         self.layer_norm1 = nice_norm.NiceNorm(
@@ -261,7 +344,8 @@ class NiceTransformer(torch.nn.Module):
         torch.Tensor
             Output tensor.
         """
-        x = self.attention_block(self.layer_norm1(x, noise)) + x
+        bias = self.position_bias() if self.position_bias is not None else None
+        x = self.attention_block(self.layer_norm1(x, noise), attn_mask=bias) + x
         x = self.MLP(self.layer_norm2(x, noise)) + x
 
         return x
@@ -306,12 +390,25 @@ class DistributedTransformer(torch.nn.Module):
         Data type passed to the attention.
     mlp_ratio : float, default: 1.0
         Hidden dimension of the MLP as a multiple of `out_dim`.
+    window_size : Sequence[int], optional
+        Size ``(lat, lon)`` in tokens of the windows the block attends within.
+        Needed for `relative_position_bias`.
+    relative_position_bias : bool, default: False
+        Add a learned bias to the attention logits that depends on the offset
+        between query and key token within the window, see
+        :class:`~beast.layers.position_bias.RelativePositionBias`. The
+        attention then runs on torch SDPA, even if `USE_TE_DPA` is set.
 
     Attributes
     ----------
     attention_block : jigsaw.modules.DistributedAttention
         Attention, including the query, key, value and output projections. Uses
-        Transformer Engine if `USE_TE_DPA` is set, otherwise torch SDPA.
+        Transformer Engine if `USE_TE_DPA` is set and the block has no
+        relative position bias, otherwise torch SDPA.
+    position_bias : beast.layers.position_bias.RelativePositionBias or None
+        Relative position bias, if `relative_position_bias`. Its table holds all
+        heads and is replicated over ``JSpatial`` and ``JChannel``; each
+        ``JChannel`` shard uses the rows of its own heads.
     layer_norm1 : torch.nn.LayerNorm
         Layer norm over this rank's channel shard, applied to the input of
         `attention_block`.
@@ -338,6 +435,8 @@ class DistributedTransformer(torch.nn.Module):
         shard_qk_norm: bool = False,
         dtype: torch.dtype = torch.float32,
         mlp_ratio: float = 1.0,
+        window_size: Sequence[int] | None = None,
+        relative_position_bias: bool = False,
     ):
         super().__init__()
 
@@ -353,11 +452,23 @@ class DistributedTransformer(torch.nn.Module):
             dropout_p=dropout,
             qk_norm=qk_norm,
             ring=False,
-            attn_backend="te" if USE_TE_DPA else "sdpa",
+            attn_backend=_attn_backend(relative_position_bias),
             dtype=dtype,
         ).to(device)
         if qk_norm and shard_qk_norm:
             _shard_qk_norm(self.attention_block, spatial_group)
+        self.position_bias = None
+        if relative_position_bias:
+            local_heads = heads // channel_group.size()
+            first = channel_group.rank() * local_heads
+            self.position_bias = _make_position_bias(
+                window_size, heads, device, (first, first + local_heads)
+            )
+            # The same table on every rank: its gradient, nonzero only in the
+            # rows of this shard's heads, is summed over both groups.
+            parallel.mark_replicated(
+                self.position_bias.table, [spatial_group, channel_group]
+            )
 
         self.layer_norm1 = torch.nn.LayerNorm(
             out_dim // channel_group.size(), device=device
@@ -397,7 +508,17 @@ class DistributedTransformer(torch.nn.Module):
         torch.Tensor
             Local output shard.
         """
-        x = self.attention_block(parallel.synced_call(self.layer_norm1, x)) + x
+        bias = (
+            parallel.synced_call(self.position_bias)
+            if self.position_bias is not None
+            else None
+        )
+        x = (
+            self.attention_block(
+                parallel.synced_call(self.layer_norm1, x), attn_mask=bias
+            )
+            + x
+        )
         x = self.mlp(parallel.synced_call(self.layer_norm2, x)) + x
         return x
 
@@ -443,12 +564,25 @@ class DistributedNICETransformer(torch.nn.Module):
         Data type passed to the attention.
     mlp_ratio : float, default: 1.0
         Hidden dimension of the MLP as a multiple of `out_dim`.
+    window_size : Sequence[int], optional
+        Size ``(lat, lon)`` in tokens of the windows the block attends within.
+        Needed for `relative_position_bias`.
+    relative_position_bias : bool, default: False
+        Add a learned bias to the attention logits that depends on the offset
+        between query and key token within the window, see
+        :class:`~beast.layers.position_bias.RelativePositionBias`. The
+        attention then runs on torch SDPA, even if `USE_TE_DPA` is set.
 
     Attributes
     ----------
     attention_block : jigsaw.modules.DistributedAttention
         Attention, including the query, key, value and output projections. Uses
-        Transformer Engine if `USE_TE_DPA` is set, otherwise torch SDPA.
+        Transformer Engine if `USE_TE_DPA` is set and the block has no
+        relative position bias, otherwise torch SDPA.
+    position_bias : beast.layers.position_bias.RelativePositionBias or None
+        Relative position bias, if `relative_position_bias`. Its table holds all
+        heads and is replicated over ``JSpatial`` and ``JChannel``; each
+        ``JChannel`` shard uses the rows of its own heads.
     layer_norm1 : beast.layers.nice_norm.DistributedNICENorm
         NICE normalization applied to the input of `attention_block`.
     layer_norm2 : beast.layers.nice_norm.DistributedNICENorm
@@ -474,6 +608,8 @@ class DistributedNICETransformer(torch.nn.Module):
         shard_qk_norm: bool = False,
         dtype: torch.dtype = torch.float32,
         mlp_ratio: float = 1.0,
+        window_size: Sequence[int] | None = None,
+        relative_position_bias: bool = False,
     ):
         super().__init__()
         self.attention_block = DistributedAttention(
@@ -487,11 +623,23 @@ class DistributedNICETransformer(torch.nn.Module):
             channel_group=channel_group,
             dropout_p=dropout,
             qk_norm=qk_norm,
-            attn_backend="te" if USE_TE_DPA else "sdpa",
+            attn_backend=_attn_backend(relative_position_bias),
             dtype=dtype,
         ).to(device)
         if qk_norm and shard_qk_norm:
             _shard_qk_norm(self.attention_block, spatial_group)
+        self.position_bias = None
+        if relative_position_bias:
+            local_heads = heads // channel_group.size()
+            first = channel_group.rank() * local_heads
+            self.position_bias = _make_position_bias(
+                window_size, heads, device, (first, first + local_heads)
+            )
+            # The same table on every rank: its gradient, nonzero only in the
+            # rows of this shard's heads, is summed over both groups.
+            parallel.mark_replicated(
+                self.position_bias.table, [spatial_group, channel_group]
+            )
         self.layer_norm1 = nice_norm.DistributedNICENorm(
             out_dim,
             noise_dim,
@@ -539,7 +687,12 @@ class DistributedNICETransformer(torch.nn.Module):
         torch.Tensor
             Local output shard.
         """
-        x = self.attention_block(self.layer_norm1(x, noise)) + x
+        bias = (
+            parallel.synced_call(self.position_bias)
+            if self.position_bias is not None
+            else None
+        )
+        x = self.attention_block(self.layer_norm1(x, noise), attn_mask=bias) + x
         x = self.mlp(self.layer_norm2(x, noise)) + x
 
         return x

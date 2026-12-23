@@ -12,6 +12,7 @@ from jigsaw.modules import DistributedLayerNorm  # type: ignore[import-not-found
 from torch._C._functorch import get_unwrapped
 
 from beast.layers.nice_norm import DistributedNICENorm, NiceNorm
+from beast.layers.position_bias import RelativePositionBias
 
 
 def _sample_variable_synced(self: vi.VIModule, variable: str) -> torch.Tensor | None:
@@ -99,7 +100,8 @@ def convert_jigsaw_vi(
     """Make a module with jigsaw layers Bayesian, in place.
 
     Linear and convolution layers become torch_blue variational layers.
-    Normalization layers keep deterministic weights. The variational parameters
+    Normalization layers and relative position biases keep deterministic
+    weights. The variational parameters
     are replicated over `spatial_pg`: they are broadcast from its first rank and
     their gradients are synchronized.
     The fan-in of the channel-sharded layers (`AVIDistributedLinear` and
@@ -139,6 +141,7 @@ def convert_jigsaw_vi(
     vi.utils.convert.ban_convert(NiceNorm)
     vi.utils.convert.ban_convert(DistributedNICENorm, ban_mode="submodule")
     vi.utils.convert.ban_convert(NiceNorm, ban_mode="submodule")
+    vi.utils.convert.ban_convert(RelativePositionBias)
 
     # The conversion replaces each parameter with fresh variational parameters,
     # which do not contain the replica marks.

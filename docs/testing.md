@@ -8,8 +8,12 @@ BEAST is tested with `pytest`, `hypothesis` and `mpi4py`, which are part of the
 ```console
 pytest                                # single process, CPU
 pytest --device cuda                  # also run the GPU tests
+mpirun -n 2 pytest --device cpu       # also run the 2-rank distributed tests
 mpirun -n 4 pytest --device cpu       # also run the 4-rank distributed tests
 ```
+
+CI runs the suite with 1, 2 and 4 ranks. Run both `mpirun` lines locally after
+changing distributed code: each runs a different set of tests.
 
 Use `--device cpu` with `mpirun` unless the machine has at least as many GPUs as
 ranks. Otherwise several ranks share one GPU and the tests fail with a NCCL
@@ -35,8 +39,10 @@ def test_on_gpu(device: torch.device) -> None:
 ### Distributed tests
 
 Mark tests that need several processes with `dist`, optionally with the number of
-ranks they need. They are skipped unless pytest runs under `mpirun` with enough
-ranks.
+ranks they need. `dist()` runs with any number of ranks above one, `dist(n)` only
+with exactly `n` ranks; otherwise the test is skipped. CI only runs the rank
+counts listed in the `ranks` matrix of `.github/workflows/ci.yml`, so a test
+marked with a new rank count is skipped in CI until that count is added there.
 
 ```python
 @pytest.mark.dist(4)
